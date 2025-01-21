@@ -19,6 +19,19 @@ The script requires the following Python packages:
 - `keyboard`
 - `time` (built-in)
 
+## ASCII Characters Used
+The dice patterns use the following ASCII box-drawing characters:
+
+| Character | Unicode |
+|-----------|---------|
+| ┌         | U+250C  |
+| ┐         | U+2510  |
+| └         | U+2514  |
+| ┘         | U+2518  |
+| │         | U+2502  |
+| ─         | U+2500  |
+| ●         | U+25CF  |
+
 ## Usage
 
 1. Run the script:
