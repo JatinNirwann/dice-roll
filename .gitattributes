@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# These run on Linux (the Raspberry Pi): never convert them to CRLF on Windows checkouts.
+*.sh text eol=lf
+*.py text eol=lf

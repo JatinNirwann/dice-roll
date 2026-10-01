@@ -1,97 +1,95 @@
-# Dice Roller
+# USB Wi-Fi Print Server
 
-A fun and interactive command-line dice rolling program that displays ASCII art dice patterns. Roll multiple dice simultaneously and display them either horizontally or vertically!
+Turn a USB printer into a network printer with a Raspberry Pi. Plug the printer into the
+Pi, run one script, then print from any PC or phone on your network by uploading a file in
+your browser.
 
-## Features
-- Roll multiple dice simultaneously
-- Choose between horizontal or vertical display patterns
-- ASCII art representation of dice faces
-- Interactive rolling with keyboard controls
-- Clean and visually appealing dice designs
-
-## Requirements
 ```
-pip install keyboard
+[ your PC / phone ] --Wi-Fi/LAN--> [ Raspberry Pi: web page + CUPS ] --USB--> [ printer ]
 ```
 
-The script requires the following Python packages:
-- `random` (built-in)
-- `keyboard`
-- `time` (built-in)
+## Install
 
-## ASCII Characters Used
-The dice patterns use the following ASCII box-drawing characters:
+On the Raspberry Pi (Raspberry Pi OS, Debian or Ubuntu), with the printer plugged in and
+switched on:
 
-| Character | Unicode |
-|-----------|---------|
-| ┌         | U+250C  |
-| ┐         | U+2510  |
-| └         | U+2514  |
-| ┘         | U+2518  |
-| │         | U+2502  |
-| ─         | U+2500  |
-| ●         | U+25CF  |
-
-## Usage
-
-1. Run the script:
 ```bash
-python dice_roller.py
+git clone https://github.com/JatinNirwann/dice-roll.git
+cd dice-roll
+sudo bash install.sh
 ```
 
-2. When prompted:
-   - Enter the number of dice you want to roll
-   - Choose display pattern:
-     - `h` for horizontal display
-     - `v` for vertical display
+The script installs CUPS and the printer drivers, finds the USB printer and sets it up,
+and starts the web app as a service that comes back after every reboot. The first run
+downloads a lot of driver packages, so it takes a few minutes on a Pi. At the end it
+prints the address to open, for example `http://192.168.1.50:8080`.
 
-3. Controls:
-   - Press `a` to roll again
-   - Press `q` to quit the program
+Re-running `install.sh` is safe: it updates the app and leaves the printer alone if it is
+already set up.
 
-## Display Examples
+| Option | What it does |
+| --- | --- |
+| `--office` | Also install LibreOffice so Word / Excel / PowerPoint files can be printed. Large download, and conversions are slow on a Pi. |
+| `--port N` | Use another port than `8080`. |
+| `--reset-printer` | Delete the printer setup and detect the printer again (e.g. after switching printers). |
 
-### Horizontal Display (h)
+## Use
+
+Open the address on any device on the same network, tap **Choose files** (or drop files on
+the page), pick copies / pages / one- or two-sided if you need to, and press **Print**.
+You can also open `http://<pi-hostname>.local:8080`.
+
+Supported files: PDF, PostScript, plain text and images (PNG, JPG, GIF, BMP, TIFF). With
+`--office` also DOC(X), ODT, RTF, XLS(X), ODS, PPT(X), ODP. The upload limit is 100 MB.
+
+## How it works
+
+- `install.sh` sets everything up (see above).
+- `server/app.py` is a small Flask app (served with waitress). It saves the upload to a
+  temp file, hands it to CUPS with `lp`, and deletes it again. Printing, drivers and
+  format conversion are all done by CUPS.
+- `ipp-usb` + driverless printing is used for modern printers; older ones get a matching
+  driver from `printer-driver-all`.
+- The service runs as an unprivileged `usbprint` user and installs to `/opt/usb-wifi-print`.
+
+## Security
+
+There is **no login**: anyone who can reach the Pi's port can print on your printer. That
+is fine on a home or office network you trust. Do not expose the port to the internet.
+
+## Troubleshooting
+
+**The page says "No printer".** Check the printer is plugged in and switched on, then run
+`sudo bash install.sh --reset-printer`. If it still fails, see what the Pi sees:
+
+```bash
+lsusb                              # is the printer listed at all?
+lpinfo -v --include-schemes usb    # does CUPS see it?
 ```
-┌─────────┐┌─────────┐
-│  ●   ●  ││    ●    │
-│    ●    ││         │
-│  ●   ●  ││         │
-└─────────┘└─────────┘
+
+**"No driver found for ...".** The installer only picks a driver that matches your exact
+model (a wrong driver prints garbage). Search for yours with
+`lpinfo -m | grep -i "<model>"`, and if there is a hit, set the printer up by hand:
+
+```bash
+sudo lpadmin -p USB_Printer -E -v "<usb:// URI from lpinfo -v>" -m "<driver from lpinfo -m>"
+sudo lpadmin -d USB_Printer
 ```
 
-### Vertical Display (v)
+Some HP printers need HP's proprietary plugin (`hp-plugin`) or a firmware file loaded at
+power-on; see the HPLIP / foo2zjs documentation for your model.
+
+**A job "disappears" without printing.** The printer's last error is shown under the
+status badge on the page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
+
+**The web page does not load.** `systemctl status usb-wifi-print` and
+`journalctl -u usb-wifi-print -n 50`.
+
+## Uninstall
+
+```bash
+sudo systemctl disable --now usb-wifi-print
+sudo rm -rf /etc/systemd/system/usb-wifi-print.service /opt/usb-wifi-print /var/lib/usb-wifi-print
+sudo userdel usbprint
+sudo lpadmin -x USB_Printer
 ```
-┌─────────┐
-│  ●   ●  │
-│    ●    │
-│  ●   ●  │
-└─────────┘
-┌─────────┐
-│    ●    │
-│         │
-│         │
-└─────────┘
-```
-
-## How It Works
-- The program uses ASCII characters to create visual representations of dice
-- Each die face is stored as a tuple of strings in a dictionary
-- Random numbers are generated to determine dice values
-- The display pattern determines how multiple dice are arranged in the output
-
-## Controls Explained
-- `a`: Roll the dice again - generates new random values
-- `q`: Quit the program gracefully
-- After each roll, the program waits for your next input
-
-## Error Handling
-- Invalid pattern inputs (anything other than 'h' or 'v') will display an error message
-- Number of dice must be a valid integer
-
-## Contributing
-Feel free to contribute to this project by:
-- Adding new dice patterns
-- Implementing new display options
-- Improving the user interface
-- Fixing bugs or improving code efficiency
