@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 #
-# USB Wi-Fi Print Server - one-shot installer for Raspberry Pi OS / Debian / Ubuntu.
+# USB Wi-Fi Print Server - single-file installer for Raspberry Pi OS / Debian / Ubuntu.
 #
-#   sudo bash install.sh [--office] [--port 8080] [--reset-printer]
+#   sudo bash install.sh [--office] [--port 9080] [--reset-printer]
 #
-# What it does:
+# This one file is everything, including the web app (see write_app at the bottom).
+# Copy it to the Raspberry Pi, run it, and it:
 #   1. installs CUPS, printer drivers and the Python web stack
 #   2. finds the USB printer and creates a CUPS queue for it
-#   3. installs the web app as a systemd service that starts on boot
+#   3. shares that printer on your local network, so any PC / phone on the same Wi-Fi can
+#      print to it directly (IPP / AirPrint)
+#   4. installs an upload web page as a service that starts on boot
 #
 # Safe to re-run: it updates the app and only creates the printer queue if missing.
 
@@ -18,10 +21,9 @@ INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
 QUEUE=USB_Printer
-PORT=8080
+PORT=9080
 OFFICE=0
 RESET_PRINTER=0
-SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
@@ -53,7 +55,7 @@ install_packages() {
   #   printer-driver-all  - drivers for HP, Epson, Brother, Samsung, Canon (Gutenprint), ...
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
-  #   avahi-daemon        - lets other PCs open http://<hostname>.local:PORT
+  #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
   local pkg optional=()
   for pkg in printer-driver-all ipp-usb cups-ipp-utils avahi-daemon; do
     if apt-cache show "$pkg" >/dev/null 2>&1; then optional+=("$pkg"); else warn "package $pkg not available, skipping"; fi
@@ -74,6 +76,10 @@ start_cups() {
   # cups-browsed auto-discovers network printers and listens on the network; this
   # box only needs its own USB printer, so keep it off.
   systemctl disable --now cups-browsed 2>/dev/null || true
+  wait_for_cups
+}
+
+wait_for_cups() {
   local _
   for _ in $(seq 1 20); do lpstat -r >/dev/null 2>&1 && return 0; sleep 1; done
   die "CUPS did not start - check: systemctl status cups"
@@ -146,7 +152,7 @@ add_queue() {  # add_queue <uri> <lpadmin driver args...>
   local uri=$1 err; shift
   # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue.
   if err=$(lpadmin -p "$QUEUE" -E -v "$uri" "$@" \
-             -o printer-is-shared=false -o printer-error-policy=retry-job 2>&1); then
+             -o printer-is-shared=true -o printer-error-policy=retry-job 2>&1); then
     lpadmin -d "$QUEUE"
     return 0
   fi
@@ -210,14 +216,49 @@ setup_printer() {
   return 1
 }
 
-# ------------------------------------------------------------------ 3. web app
+# ------------------------------------------------------------------ 3. LAN sharing
+# Makes CUPS listen on the network and advertise the printer over mDNS/DNS-SD (this is what
+# iPhones, Android, macOS, Windows 10+ and Linux look for). CUPS only accepts connections from
+# the local subnet ("@LOCAL"), only allows printing, and keeps administration local to this machine.
+share_printer() {
+  say "Sharing the printer on your network"
+  systemctl enable --now avahi-daemon 2>/dev/null ||
+    warn "avahi-daemon is not running: devices will not find the printer by themselves (they can still add it by address)"
+  cupsctl --share-printers
+  wait_for_cups   # CUPS reloads itself after the config change
+  if lpstat -p "$QUEUE" >/dev/null 2>&1; then
+    lpadmin -p "$QUEUE" -o printer-is-shared=true
+    info "'$QUEUE' is shared: anyone on your local network can print to it"
+  else
+    info "Sharing is on; '$QUEUE' will be shared as soon as the printer is set up"
+  fi
+  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow 631/tcp >/dev/null && ufw allow 5353/udp >/dev/null && info "Opened ports 631/tcp and 5353/udp in ufw"
+  fi
+}
+
+# True if something is already listening on the port (an exclusive bind attempt fails).
+port_in_use() {  # port_in_use <port>
+  command -v python3 >/dev/null || return 1
+  python3 - "$1" <<'PY'
+import socket, sys
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # a closed connection in TIME_WAIT is not "in use"
+try:
+    s.bind(("0.0.0.0", int(sys.argv[1])))
+except OSError:
+    sys.exit(0)
+sys.exit(1)
+PY
+}
+
+# ------------------------------------------------------------------ 4. web app
 install_app() {
   say "Installing the web app"
   id -u "$SERVICE_USER" >/dev/null 2>&1 ||
     useradd --system --user-group --home-dir "$STATE_DIR" --create-home --shell /usr/sbin/nologin "$SERVICE_USER"
 
-  install -d -m 755 "$INSTALL_DIR"
-  install -m 644 "$SRC/server/app.py" "$SRC/server/index.html" "$INSTALL_DIR/"
+  write_app
 
   cat >"/etc/systemd/system/$APP.service" <<EOF
 [Unit]
@@ -276,26 +317,523 @@ main() {
   done
 
   if ! [[ $PORT =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then die "invalid port: $PORT"; fi
-  [[ $EUID -eq 0 ]] || { command -v sudo >/dev/null || die "run this as root"; exec sudo bash "$0" ${args[@]+"${args[@]}"}; }
+  if [[ $EUID -ne 0 ]]; then
+    if [[ ! -f $0 ]] || ! command -v sudo >/dev/null; then die "run this as root: sudo bash install.sh"; fi
+    exec sudo bash "$0" ${args[@]+"${args[@]}"}
+  fi
   command -v apt-get >/dev/null || die "this installer needs a Debian-based system (Raspberry Pi OS, Debian, Ubuntu)"
-  [[ -f $SRC/server/app.py && -f $SRC/server/index.html ]] || die "run install.sh from the repository folder (server/ is missing)"
+
+  # Fail early (before the long downloads) if the web port is taken. Our own service from an
+  # earlier run is stopped first so a re-run does not trip over itself.
+  systemctl stop "$APP" 2>/dev/null || true
+  if port_in_use "$PORT"; then
+    die "port $PORT is already used by another program. Pick a free one: sudo bash install.sh --port 9100"
+  fi
 
   install_packages
   start_cups
   printer_ok=1; setup_printer || printer_ok=0
+  share_printer
   install_app
 
   say "Done"
+  local ip host
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}'); host="$(hostname).local"
   if wait_for_web; then
-    ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-    info "Open this from any PC or phone on your network:"
+    info "Upload & print page - open from any PC or phone on your network:"
     [[ -n $ip ]] && info "    http://$ip:$PORT"
-    info "    http://$(hostname).local:$PORT"
+    info "    http://$host:$PORT"
   else
     warn "The web app did not respond. Check: journalctl -u $APP -n 50"
   fi
-  (( printer_ok )) || warn "The page will say 'No printer' until a printer is set up (see above)."
+  info ""
+  info "Or add it as a normal network printer on your devices (phones usually find it by themselves):"
+  info "    Mac / Linux / Android:  ipp://${ip:-$host}:631/printers/$QUEUE"
+  info "    Windows:                http://${ip:-$host}:631/printers/$QUEUE"
+  (( printer_ok )) || warn "No printer is set up yet, so printing will not work until it is (see above)."
 }
 
-# Only run when executed, not when sourced (the tests source this file).
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
+# ------------------------------------------------------------------ the web app itself
+# Written to $INSTALL_DIR on every run. To change the app, edit the text between the markers.
+write_app() {
+  install -d -m 755 "$INSTALL_DIR"
+  cat >"$INSTALL_DIR/app.py" <<'__APP_PY__'
+#!/usr/bin/env python3
+"""USB Wi-Fi print server.
+
+Open the page from any device on the LAN, pick a file, and it is printed on the
+USB printer attached to this machine. Printing itself is done by CUPS (`lp`);
+this app is only the upload form and a status view.
+"""
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+
+from flask import Flask, jsonify, request, send_from_directory
+from werkzeug.utils import secure_filename
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PORT = int(os.environ.get("PORT", "9080"))
+PRINTER_NAME = os.environ.get("PRINTER_NAME", "USB_Printer")
+MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "100"))
+
+# Formats CUPS can print on its own (pdf, postscript, plain text, common images).
+DIRECT_TYPES = {"pdf", "ps", "txt", "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff"}
+# Formats converted to PDF with LibreOffice first (only if it is installed).
+OFFICE_TYPES = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"}
+SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
+ALLOWED_TYPES = DIRECT_TYPES | (OFFICE_TYPES if SOFFICE else set())
+
+PAGES_RE = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
+SIDES = {
+    "one": "one-sided",
+    "long": "two-sided-long-edge",
+    "short": "two-sided-short-edge",
+}
+
+# Plain-English versions of the CUPS printer-state-reasons worth telling people about.
+ALERTS = {
+    "offline": "Printer is offline or switched off",
+    "media-empty": "Out of paper",
+    "media-needed": "Out of paper",
+    "media-jam": "Paper jam",
+    "toner-empty": "Out of toner",
+    "marker-supply-empty": "Out of ink/toner",
+    "cover-open": "Cover is open",
+    "door-open": "Door is open",
+}
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = (MAX_UPLOAD_MB + 1) * 1024 * 1024
+
+recent_jobs = deque(maxlen=15)  # newest first: {id, name, copies, time}
+office_lock = threading.Lock()  # LibreOffice does not like concurrent runs
+
+
+def run(cmd, timeout=30, **kwargs):
+    env = {**os.environ, "LC_ALL": "C"}  # CUPS tools print English only with LC_ALL=C
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, **kwargs)
+
+
+def get_printers():
+    """Return {name: {state, detail}} for every CUPS queue, or {} if CUPS is unavailable."""
+    try:
+        out = run(["lpstat", "-l", "-p"]).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    printers, current, expect_reason = {}, None, False
+    for line in out.splitlines():
+        m = re.match(r"printer (\S+) (.*)", line)
+        if m:
+            name, rest = m.groups()
+            state = "printing" if rest.startswith("now printing") else \
+                    "idle" if rest.startswith("is idle") else "stopped"
+            current = printers[name] = {"state": state, "detail": ""}
+            expect_reason = True
+        elif current is None:
+            continue
+        elif expect_reason:
+            expect_reason = False  # CUPS puts the printer's last message right after the header line
+            message = line.strip()
+            if line.startswith("\t") and message != "Form mounted:":
+                current["detail"] = message if current["state"] == "stopped" else "Last message: " + message
+        elif line.strip().startswith("Alerts:") and not current["detail"]:
+            reasons = [r.strip() for r in line.split(":", 1)[1].split(",")]
+            current["detail"] = describe_alerts(reasons)
+    return printers
+
+
+def describe_alerts(reasons):
+    messages = []
+    for reason in reasons:
+        key = re.sub(r"-(report|warning|error)$", "", reason)
+        if key in ("none", ""):
+            continue
+        text = ALERTS.get(key, key.replace("-", " ").capitalize())
+        if text not in messages:
+            messages.append(text)
+    return ", ".join(messages)
+
+
+def pick_printer(printers):
+    if not printers:
+        return None
+    if PRINTER_NAME in printers:
+        return PRINTER_NAME
+    try:
+        out = run(["lpstat", "-d"]).stdout
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    m = re.search(r"destination: (\S+)", out)
+    if m and m.group(1) in printers:
+        return m.group(1)
+    return next(iter(printers))
+
+
+def active_job_ids(printer):
+    try:
+        out = run(["lpstat", "-W", "not-completed", "-o", printer]).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {int(m.group(1)) for m in re.finditer(r"^\S+-(\d+)\s", out, re.M)}
+
+
+def to_pdf(src, outdir):
+    """Convert an office document to PDF with LibreOffice; returns the PDF path."""
+    env = {**os.environ, "HOME": os.environ.get("HOME") or tempfile.gettempdir()}
+    with office_lock:
+        r = subprocess.run(
+            [SOFFICE, "--headless", "--norestore", "--convert-to", "pdf", "--outdir", outdir, src],
+            capture_output=True, text=True, timeout=180, env=env,
+        )
+    pdf = os.path.join(outdir, os.path.splitext(os.path.basename(src))[0] + ".pdf")
+    if not os.path.exists(pdf):
+        raise RuntimeError("Could not convert this document to PDF: " + (r.stderr or r.stdout).strip()[:200])
+    return pdf
+
+
+def submit(printer, path, title, copies, pages, sides):
+    cmd = ["lp", "-d", printer, "-n", str(copies), "-t", title]
+    if pages:
+        cmd += ["-P", pages]
+    if sides:
+        cmd += ["-o", "sides=" + sides]
+    r = run(cmd + [path])
+    m = re.search(r"request id is \S+-(\d+)", r.stdout)
+    if r.returncode != 0 or not m:
+        raise RuntimeError((r.stderr or r.stdout).strip() or "lp failed")
+    return int(m.group(1))
+
+
+@app.route("/")
+def index():
+    resp = send_from_directory(HERE, "index.html")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/status")
+def api_status():
+    printers = get_printers()
+    name = pick_printer(printers)
+    if name is None:
+        printer = {"name": None, "state": "missing",
+                   "detail": "No printer set up yet. Plug it in, switch it on and re-run install.sh."}
+    else:
+        printer = {"name": name, **printers[name]}
+    active = active_job_ids(name) if name else set()
+    jobs = [{**j, "status": "printing" if j["id"] in active else "sent"} for j in recent_jobs]
+    return jsonify(printer=printer, jobs=jobs, types=sorted(ALLOWED_TYPES), office=bool(SOFFICE),
+                   max_mb=MAX_UPLOAD_MB)
+
+
+@app.route("/api/print", methods=["POST"])
+def api_print():
+    name = pick_printer(get_printers())
+    if name is None:
+        return jsonify(error="No printer is set up on this machine."), 503
+
+    uploads = [f for f in request.files.getlist("files") if f.filename]
+    if not uploads:
+        return jsonify(error="Choose a file first."), 400
+
+    try:
+        copies = max(1, min(99, int(request.form.get("copies", "1"))))
+    except ValueError:
+        return jsonify(error="Copies must be a number."), 400
+    pages = request.form.get("pages", "").replace(" ", "")
+    if pages and not PAGES_RE.match(pages):
+        return jsonify(error="Pages must look like 1-3,5."), 400
+    sides = SIDES.get(request.form.get("sides", "one"))
+
+    results = []
+    for upload in uploads:
+        original = os.path.basename(upload.filename)
+        ext = os.path.splitext(original)[1].lower().lstrip(".")
+        if ext not in ALLOWED_TYPES:
+            hint = " (install LibreOffice with `sudo ./install.sh --office` for Word/Excel/PowerPoint)" \
+                if ext in OFFICE_TYPES else ""
+            results.append({"name": original, "ok": False, "error": f"Unsupported file type .{ext}{hint}"})
+            continue
+        with tempfile.TemporaryDirectory(prefix="print-") as tmp:
+            path = os.path.join(tmp, "upload." + ext)
+            upload.save(path)
+            try:
+                if ext in OFFICE_TYPES:
+                    path = to_pdf(path, tmp)
+                job_id = submit(name, path, secure_filename(original) or "upload", copies, pages, sides)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                results.append({"name": original, "ok": False, "error": str(exc)})
+                continue
+        recent_jobs.appendleft({"id": job_id, "name": original, "copies": copies,
+                                "time": time.strftime("%H:%M:%S")})
+        results.append({"name": original, "ok": True, "job": job_id})
+    return jsonify(results=results)
+
+
+@app.route("/api/cancel/<int:job_id>", methods=["POST"])
+def api_cancel(job_id):
+    name = pick_printer(get_printers())
+    if name is None or job_id not in {j["id"] for j in recent_jobs}:
+        return jsonify(error="Unknown job."), 404
+    r = run(["cancel", f"{name}-{job_id}"])
+    if r.returncode != 0:
+        return jsonify(error=(r.stderr or "Could not cancel the job.").strip()), 500
+    return jsonify(ok=True)
+
+
+@app.errorhandler(413)
+def too_large(_):
+    return jsonify(error=f"File is too large (limit {MAX_UPLOAD_MB} MB)."), 413
+
+
+if __name__ == "__main__":
+    from waitress import serve
+
+    print(f"Print server listening on http://0.0.0.0:{PORT}  (printer queue: {PRINTER_NAME})", flush=True)
+    serve(app, host="0.0.0.0", port=PORT, threads=8, max_request_body_size=(MAX_UPLOAD_MB + 2) * 1024 * 1024)
+__APP_PY__
+  cat >"$INSTALL_DIR/index.html" <<'__INDEX_HTML__'
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Print Server</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #fff; --text: #1d2330; --muted: #667085; --line: #d9dde5;
+    --accent: #2563eb; --accent-text: #fff; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11141b; --card: #1a1f2a; --text: #e8ebf2; --muted: #98a2b3; --line: #2d3443; --accent: #3b82f6; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 48px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 1.35rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 0 0 10px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; padding: 4px 12px;
+          border-radius: 999px; border: 1px solid var(--line); background: var(--card); white-space: nowrap; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .idle .dot { background: var(--ok); } .printing .dot { background: var(--warn); }
+  .stopped .dot, .missing .dot { background: var(--bad); }
+  #printer-detail { color: var(--bad); font-size: .9rem; margin: -8px 0 12px; }
+  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 28px 12px; text-align: center;
+          cursor: pointer; color: var(--muted); transition: border-color .15s, background .15s; }
+  #drop.over, #drop:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
+  #drop strong { color: var(--text); }
+  #drop small { display: block; margin-top: 4px; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  #files li, #jobs li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  #files li:first-child, #jobs li:first-child { border-top: 0; }
+  .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+  .options { display: flex; flex-wrap: wrap; gap: 12px; margin: 14px 0; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: var(--muted); }
+  input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
+                  border-radius: 8px; padding: 8px 10px; }
+  input[type=number] { width: 5.5em; } input[type=text] { width: 11em; }
+  button { font: inherit; border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer;
+           background: var(--accent); color: var(--accent-text); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button.link { background: none; color: var(--bad); padding: 4px 8px; }
+  progress { width: 100%; height: 8px; margin-top: 12px; display: none; }
+  #msg { margin-top: 12px; font-size: .95rem; min-height: 1.4em; }
+  .ok { color: var(--ok); } .err { color: var(--bad); }
+  .empty { color: var(--muted); }
+  .hint { color: var(--muted); font-size: .9rem; margin: 0 0 10px; }
+  .addr { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .addr .label { width: 6.5em; color: var(--muted); font-size: .85rem; flex: none; }
+  code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line);
+         border-radius: 8px; padding: 6px 10px; font-size: .85rem; }
+  button.small { padding: 6px 12px; font-size: .85rem; background: var(--bg); color: var(--text); border: 1px solid var(--line); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Print Server</h1>
+    <span id="printer" class="pill missing"><span class="dot"></span><span id="printer-text">Checking…</span></span>
+  </header>
+  <div id="printer-detail"></div>
+
+  <section class="card">
+    <div id="drop" tabindex="0">
+      <strong>Tap to choose files</strong> or drop them here
+      <small id="types"></small>
+    </div>
+    <input id="picker" type="file" multiple hidden>
+    <ul id="files"></ul>
+
+    <div class="options">
+      <label>Copies <input id="copies" type="number" min="1" max="99" value="1"></label>
+      <label>Pages <input id="pages" type="text" placeholder="all, or 1-3,5"></label>
+      <label>Sides
+        <select id="sides">
+          <option value="one">One-sided</option>
+          <option value="long">Two-sided (long edge)</option>
+          <option value="short">Two-sided (short edge)</option>
+        </select>
+      </label>
+    </div>
+    <button id="print" disabled>Print</button>
+    <progress id="bar" max="100" value="0"></progress>
+    <div id="msg"></div>
+  </section>
+
+  <section class="card" id="share" hidden>
+    <h2>Print from your computer or phone</h2>
+    <p class="hint">Phones and tablets on this network usually find the printer by themselves.
+      To add it on a computer, use one of these addresses:</p>
+    <div class="addr"><span class="label">Mac / Linux</span><code id="url-ipp"></code><button class="small" data-copy="url-ipp">Copy</button></div>
+    <div class="addr"><span class="label">Windows</span><code id="url-http"></code><button class="small" data-copy="url-http">Copy</button></div>
+  </section>
+
+  <section class="card">
+    <h2>Recent jobs</h2>
+    <ul id="jobs"><li class="empty">Nothing printed yet.</li></ul>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let chosen = [];
+let uploading = false;
+let maxMb = 100;
+
+const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+const esc = s => s.replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+
+function setMsg(text, cls) { $("msg").textContent = text; $("msg").className = cls || ""; }
+
+function renderFiles() {
+  $("files").innerHTML = chosen.map((f, i) =>
+    `<li><span class="name">${esc(f.name)}</span><span class="meta">${fmtSize(f.size)}</span>` +
+    `<button class="link" data-i="${i}" aria-label="Remove">✕</button></li>`).join("");
+  $("print").disabled = uploading || chosen.length === 0;
+}
+
+function addFiles(list) { chosen.push(...list); setMsg(""); renderFiles(); }
+
+$("drop").onclick = () => $("picker").click();
+$("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("picker").click(); } };
+$("picker").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
+$("files").onclick = e => {
+  const i = e.target.dataset && e.target.dataset.i;
+  if (i !== undefined) { chosen.splice(+i, 1); renderFiles(); }
+};
+["dragenter", "dragover"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave", "drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
+$("drop").addEventListener("drop", e => addFiles([...e.dataTransfer.files]));
+
+$("print").onclick = () => {
+  const form = new FormData();
+  chosen.forEach(f => form.append("files", f));
+  form.append("copies", $("copies").value || "1");
+  form.append("pages", $("pages").value);
+  form.append("sides", $("sides").value);
+
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", "/api/print");
+  xhr.upload.onprogress = e => { if (e.lengthComputable) $("bar").value = (e.loaded / e.total) * 100; };
+  xhr.onloadend = () => {
+    uploading = false;
+    $("bar").style.display = "none";
+    let data = {};
+    try { data = JSON.parse(xhr.responseText); } catch (_) {}
+    if (!data.results) {
+      const tooBig = xhr.status === 413 ? `Files are too large (limit ${maxMb} MB per upload).` : "";
+      setMsg(data.error || tooBig || "Could not reach the print server.", "err");
+    } else {
+      const failed = data.results.filter(r => !r.ok);
+      const sent = data.results.length - failed.length;
+      const parts = [];
+      if (sent) parts.push(`Sent ${sent} file${sent > 1 ? "s" : ""} to the printer.`);
+      failed.forEach(r => parts.push(`${r.name}: ${r.error}`));
+      setMsg(parts.join("\n"), failed.length ? "err" : "ok");
+      // keep only the files that failed so they can be retried
+      const bad = new Set(failed.map(r => r.name));
+      chosen = chosen.filter(f => bad.has(f.name));
+    }
+    renderFiles();
+    refresh();
+  };
+  uploading = true;
+  $("bar").value = 0;
+  $("bar").style.display = "block";
+  setMsg("Uploading…");
+  $("print").disabled = true;
+  xhr.send(form);
+};
+
+function copyText(id, btn) {
+  const text = $(id).textContent;
+  const done = () => { btn.textContent = "Copied"; setTimeout(() => btn.textContent = "Copy", 1500); };
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done); return; }
+  const range = document.createRange();  // plain http on a LAN is not a secure context: select + execCommand
+  range.selectNodeContents($(id));
+  getSelection().removeAllRanges(); getSelection().addRange(range);
+  try { document.execCommand("copy"); done(); } catch (_) {}
+}
+document.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyText(b.dataset.copy, b));
+
+$("jobs").onclick = async e => {
+  const id = e.target.dataset && e.target.dataset.cancel;
+  if (!id) return;
+  e.target.disabled = true;
+  await fetch("/api/cancel/" + id, {method: "POST"});
+  refresh();
+};
+
+async function refresh() {
+  let s;
+  try { s = await (await fetch("/api/status")).json(); }
+  catch (_) {
+    $("printer").className = "pill missing";
+    $("printer-text").textContent = "Server unreachable";
+    return;
+  }
+  const p = s.printer;
+  maxMb = s.max_mb;
+  const labels = {idle: "Ready", printing: "Printing…", stopped: "Needs attention", missing: "No printer"};
+  $("printer").className = "pill " + p.state;
+  $("printer-text").textContent = (p.name ? p.name.replace(/_/g, " ") + " · " : "") + labels[p.state];
+  $("printer-detail").textContent = p.detail || "";
+  $("share").hidden = !p.name;
+  if (p.name) {
+    const path = `${location.hostname}:631/printers/${p.name}`;
+    $("url-ipp").textContent = "ipp://" + path;
+    $("url-http").textContent = "http://" + path;
+  }
+  $("types").textContent = "PDF, images, text" + (s.office ? ", Word / Excel / PowerPoint" : "") +
+                            " · up to " + s.max_mb + " MB";
+  $("picker").accept = s.types.map(t => "." + t).join(",");
+
+  $("jobs").innerHTML = s.jobs.length ? s.jobs.map(j =>
+    `<li><span class="name">${esc(j.name)}${j.copies > 1 ? " ×" + j.copies : ""}</span>` +
+    `<span class="meta">${j.time} · ${j.status === "printing" ? "in queue" : "sent"}</span>` +
+    (j.status === "printing" ? `<button class="link" data-cancel="${j.id}">Cancel</button>` : "") +
+    `</li>`).join("") : '<li class="empty">Nothing printed yet.</li>';
+}
+
+renderFiles();
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+__INDEX_HTML__
+  chmod 644 "$INSTALL_DIR/app.py" "$INSTALL_DIR/index.html"
+}
+
+# Run main when executed (or piped into bash); do nothing when sourced, which the tests do.
+if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
