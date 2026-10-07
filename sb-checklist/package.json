@@ -1,0 +1,21 @@
+{
+  "name": "sb-checklist",
+  "version": "0.1.0",
+  "description": "Prepares an export Shipping Bill checklist and ICEGATE CACHE01 (.sb) flat file for a Customs Broker to check before filing.",
+  "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=18"
+  },
+  "bin": {
+    "sb-checklist": "./cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "build": "node scripts/build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

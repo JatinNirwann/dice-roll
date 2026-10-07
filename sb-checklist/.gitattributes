@@ -1,0 +1,5 @@
+# Flat files carry ASCII 29 separators and CRLF line ends that must survive git untouched.
+*.sb   -text
+*.ack  -text
+*.nak  -text
+*.qry  -text

@@ -1,0 +1,120 @@
+// Values a CB checklist shows that are not themselves fields of the flat file: item and
+// invoice values, FOB, INR conversions, and estimates of drawback, RoDTEP and IGST.
+// ICES computes the official figures; these are for the CB and exporter to cross-check.
+//
+// Checklist-only inputs live in job.extra.items["<invoice sr>/<item sr>"]:
+//   { igstRate, dbkPercent, dbkRate, rodtepPercent, rodtepRate }   (rates per unit are INR caps)
+
+import { mul, add, sub, div, round, percentOf, cmp } from './format.js';
+
+const blank = (v) => v === undefined || v === null || String(v).trim() === '';
+const up = (v) => String(v ?? '').trim().toUpperCase();
+const num = (v) => (blank(v) ? null : String(v).replace(/,/g, '').trim());
+
+/** INR for one unit of each currency, from the EXCHANGE rows (Rate / Unit, unit defaults to 1). */
+export function ratesOf(job) {
+  const rates = { INR: '1' };
+  for (const e of job.records?.EXCHANGE || []) {
+    const cur = up(e.currency_code);
+    if (!cur || blank(e.rate)) continue;
+    const unit = blank(e.unit_in_rs) || cmp(e.unit_in_rs, 0) === 0 ? '1' : num(e.unit_in_rs);
+    rates[cur] = blank(e.unit_in_rs) ? num(e.rate) : div(8, num(e.rate), unit);
+  }
+  return rates;
+}
+
+
+const toInr = (amount, cur, rates) => (blank(amount) || !rates[up(cur)] ? null : mul(2, num(amount), rates[up(cur)]));
+
+/** Lower of a percentage of FOB and a per-unit cap, as drawback and RoDTEP schedules work. */
+function benefit(fobInr, qty, percent, perUnit) {
+  const byPct = !blank(percent) && fobInr ? percentOf(2, fobInr, num(percent)) : null;
+  const byQty = !blank(perUnit) && !blank(qty) ? mul(2, num(qty), num(perUnit)) : null;
+  if (byPct && byQty) return cmp(byPct, byQty) <= 0 ? byPct : byQty;
+  return byPct || byQty;
+}
+
+export function computeJob(job) {
+  const rates = ratesOf(job);
+  const extra = job.extra?.items || {};
+  const warnings = [];
+  const invoices = (job.records?.INVOICE || []).map((inv) => ({ record: inv, sr: Number(inv.invoice_sr_no), items: [] }));
+  const bySr = new Map(invoices.map(i => [i.sr, i]));
+  const items = [];
+
+  (job.records?.ITEM || []).forEach((it, index) => {
+    const q = num(it.quantity), p = num(it.unit_price);
+    const units = blank(it.no_of_units) ? '1' : num(it.no_of_units);
+    let valueFc = null;
+    if (q && p && cmp(units, 0) !== 0) valueFc = div(2, mul(8, q, p), units);
+    const row = { record: it, index, key: `${Number(it.invoice_sr_no)}/${Number(it.item_sr_no)}`, valueFc };
+    items.push(row);
+    bySr.get(Number(it.invoice_sr_no))?.items.push(row);
+  });
+
+  for (const inv of invoices) {
+    const r = inv.record;
+    const cur = up(r.invoice_currency);
+    inv.currency = cur;
+    inv.rate = rates[cur] || null;
+    inv.valueFc = inv.items.length ? add(2, ...inv.items.map(i => i.valueFc || '0')) : null;
+    inv.valueInr = inv.valueFc && inv.rate ? mul(2, inv.valueFc, inv.rate) : null;
+    if (cur && !inv.rate) warnings.push({ table: 'EXCHANGE', index: null, field: null, message: `No exchange rate entered for ${cur}; INR values on the checklist are left blank.` });
+
+    // Deductions from invoice value to reach FOB, all in INR.
+    const af = up(r.add_freight);
+    const freightIncluded = af === 'B' || af === 'F' || ['CIF', 'CF'].includes(up(r.nature_of_contract));
+    const insuranceIncluded = af === 'B' || af === 'I' || ['CIF', 'CI'].includes(up(r.nature_of_contract));
+    const pctOrAmt = (rateF, amtF, curF) => (!blank(r[amtF]) ? toInr(r[amtF], r[curF] || cur, rates)
+      : !blank(r[rateF]) && inv.valueInr ? percentOf(2, inv.valueInr, num(r[rateF])) : null);
+    inv.freightInr = freightIncluded && !blank(r.freight_amount) ? toInr(r.freight_amount, r.freight_currency || cur, rates) : null;
+    inv.insuranceInr = insuranceIncluded ? pctOrAmt('insurance_rate', 'insurance_amount', 'insurance_currency') : null;
+    inv.commissionInr = pctOrAmt('commission_rate', 'commission_amount', 'commission_currency');
+    inv.discountInr = pctOrAmt('discount_rate', 'discount_amount', 'discount_currency');
+    inv.otherInr = pctOrAmt('other_deductions_rate', 'other_deductions_amount', 'other_deductions_currency');
+    const deductions = [inv.freightInr, inv.insuranceInr, inv.commissionInr, inv.discountInr, inv.otherInr].filter(Boolean);
+    inv.fobExact = deductions.every(d => cmp(d, 0) === 0);
+    inv.fobInr = inv.valueInr ? sub(2, inv.valueInr, add(2, ...deductions)) : null;
+    inv.fobFc = inv.fobInr && inv.rate ? div(2, inv.fobInr, inv.rate) : null;
+    if (inv.fobExact && inv.valueFc) inv.fobFc = inv.valueFc;
+
+    // Spread FOB over items by value; with no deductions each item is converted on its own,
+    // which is how a commercial invoice states INR line values.
+    let allocated = '0';
+    inv.items.forEach((row, n) => {
+      row.rate = inv.rate;
+      row.fobExact = inv.fobExact;
+      if (!row.valueFc || !inv.rate) return;
+      if (inv.fobExact) row.fobInr = mul(2, row.valueFc, inv.rate);
+      else if (inv.fobInr && inv.valueFc && cmp(inv.valueFc, 0) !== 0) {
+        row.fobInr = n === inv.items.length - 1 ? sub(2, inv.fobInr, allocated)
+          : div(2, mul(8, inv.fobInr, row.valueFc), inv.valueFc);
+        allocated = add(2, allocated, row.fobInr);
+      }
+    });
+    inv.dbkInr = null;
+    inv.rodtepInr = null;
+  }
+
+  for (const row of items) {
+    const x = extra[row.key] || {};
+    row.igstRate = num(x.igstRate);
+    const taxable = num(row.record.taxable_value) || row.fobInr;
+    row.igstExpected = row.igstRate && taxable ? percentOf(2, taxable, row.igstRate) : null;
+    const dbkQty = (job.records?.DBK || []).find(d => `${Number(d.invoice_sr_no)}/${Number(d.item_sr_no)}` === row.key)?.dbk_quantity;
+    row.dbkInr = benefit(row.fobInr, dbkQty || row.record.quantity, x.dbkPercent, x.dbkRate);
+    row.rodtepInr = benefit(row.fobInr, row.record.quantity, x.rodtepPercent, x.rodtepRate);
+  }
+  for (const inv of invoices) {
+    const sum = (k) => (inv.items.some(i => i[k]) ? add(2, ...inv.items.map(i => i[k] || '0')) : null);
+    inv.dbkInr = sum('dbkInr');
+    inv.rodtepInr = sum('rodtepInr');
+    inv.igstInr = inv.items.some(i => !blank(i.record.igst_amount)) ? add(2, ...inv.items.map(i => num(i.record.igst_amount) || '0')) : null;
+  }
+
+  const total = (k) => (invoices.some(i => i[k]) ? add(2, ...invoices.map(i => i[k] || '0')) : null);
+  return {
+    rates, invoices, items, warnings,
+    totals: { fobInr: total('fobInr'), valueInr: total('valueInr'), dbkInr: total('dbkInr'), rodtepInr: total('rodtepInr'), igstInr: total('igstInr') },
+  };
+}

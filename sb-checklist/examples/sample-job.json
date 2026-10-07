@@ -1,0 +1,123 @@
+{
+  "format": "sb-checklist/1",
+  "settings": {
+    "filerId": "DEMOCB01",
+    "cbName": "DEMO CUSTOMS BROKERS",
+    "customHouse": "INTKD6",
+    "jobNo": "101",
+    "jobDate": "2026-10-07",
+    "mode": "P",
+    "controlNo": ""
+  },
+  "records": {
+    "SB": [
+      {
+        "cha_license_no": "ABCDE1234FCH001",
+        "iec": "PQRSX6789K",
+        "branch_sr_no": "0",
+        "exporter_name": "DEMO FOOTWEAR EXPORTS",
+        "exporter_address1": "PLOT 12, SAMPLE INDUSTRIAL AREA",
+        "exporter_city": "NEW DELHI",
+        "exporter_state": "DELHI",
+        "exporter_pin": "110020",
+        "exporter_type": "P",
+        "exporter_class": "R",
+        "state_of_origin": "07",
+        "ad_code": "0000001",
+        "consignee_name": "EXAMPLE TRADING SDN BHD",
+        "consignee_address1": "NO 1 JALAN CONTOH 4",
+        "consignee_address2": "41200 KLANG",
+        "consignee_country": "MY",
+        "port_of_loading": "INTKD6",
+        "port_of_final_destination": "MYPKG",
+        "country_of_final_destination": "MY",
+        "country_of_discharge": "MY",
+        "port_of_discharge": "MYPKG",
+        "nature_of_cargo": "C",
+        "gross_weight": "1829",
+        "net_weight": "1767",
+        "unit_of_measurement": "KGS",
+        "total_packages": "60",
+        "no_of_containers": "1",
+        "marks_and_numbers": "WE INTEND TO CLAIM REWARDS UNDER THE REMISSION OF DUTIES AND TAXES ON EXPORTED PRODUCTS (RODTEP) SCHEME",
+        "gstn_type": "GSN",
+        "gstn_id": "07PQRSX6789K1ZU"
+      }
+    ],
+    "INVOICE": [
+      {
+        "invoice_sr_no": "1",
+        "invoice_no": "DF/101/26-27",
+        "invoice_date": "2026-09-30",
+        "invoice_currency": "USD",
+        "nature_of_contract": "FOB",
+        "buyer_name": "SAMPLE WHOLESALE TRADING LLC",
+        "buyer_address1": "OFFICE 4, EXAMPLE PARK",
+        "buyer_address2": "DUBAI UAE",
+        "add_freight": "N",
+        "nature_of_payment": "DA",
+        "payment_period_days": "180"
+      }
+    ],
+    "EXCHANGE": [
+      { "currency_code": "USD", "currency_name": "US DOLLAR", "rate": "95.25", "is_standard_currency": "Y" }
+    ],
+    "ITEM": [
+      {
+        "invoice_sr_no": "1",
+        "item_sr_no": "1",
+        "scheme_code": "19",
+        "ritc_code": "64041990",
+        "description_1": "MENS SYNTHETIC SHOES",
+        "unit_of_measurement": "PRS",
+        "quantity": "2400",
+        "unit_price": "27.25",
+        "unit_of_rate": "PRS",
+        "no_of_units": "1",
+        "pmv": "2600",
+        "third_party": "N",
+        "reward_item": "Y",
+        "end_use": "GNX200",
+        "igst_payment_status": "P",
+        "taxable_value": "6229350.00",
+        "igst_amount": "1121283.00"
+      }
+    ],
+    "DBK": [
+      { "invoice_sr_no": "1", "item_sr_no": "1", "dbk_serial_no": "640402B", "dbk_quantity": "2400" }
+    ],
+    "SW_INFO_TYPE": [
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "ORC", "info_qualifier": "STO", "info_code": "07" },
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "ORC", "info_qualifier": "DOO", "info_code": "83" },
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "ORC", "info_qualifier": "EPT", "info_code": "NCPTI" },
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "DTY", "info_qualifier": "GCESS", "info_msr": "0", "info_uqc": "INR" },
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "CHR", "info_qualifier": "SQC", "info_msr": "2400", "info_uqc": "PRS" },
+      { "invoice_sr_no": "1", "item_sr_no": "1", "info_type": "DTY", "info_qualifier": "RDT", "info_code": "RODTEPY", "info_msr": "2400", "info_uqc": "PRS" }
+    ],
+    "CONTAINER": [
+      { "container_no": "MSKU1234565", "container_size": "40", "seal_type_indicator": "RFID", "excise_seal_no": "SL000123" }
+    ],
+    "SUPPORTINGDOCS": [
+      {
+        "invoice_sr_no": "1",
+        "item_sr_no": "1",
+        "image_reference_number": "2026100300000001",
+        "document_type_code": "331000",
+        "document_issue_party_name": "DEMO FOOTWEAR EXPORTS",
+        "document_issuing_party_name_address1": "PLOT 12, SAMPLE INDUSTRIAL AREA",
+        "document_issuing_party_name_city": "NEW DELHI",
+        "document_reference_no": "DF/101/26-27",
+        "place_of_issue": "NEW DELHI",
+        "document_issue_date": "2026-09-30",
+        "document_beneficiary_party_name": "EXAMPLE TRADING SDN BHD",
+        "document_beneficiary_party_name_address1": "NO 1 JALAN CONTOH 4",
+        "document_beneficiary_party_name_city": "KLANG",
+        "file_type": "pdf"
+      }
+    ]
+  },
+  "extra": {
+    "names": { "INTKD6": "TUGHLAKABAD (ICD)", "MYPKG": "PORT KELANG" },
+    "items": { "1/1": { "igstRate": "18", "dbkRate": "143.8", "rodtepPercent": "1.2" } }
+  }
+}
