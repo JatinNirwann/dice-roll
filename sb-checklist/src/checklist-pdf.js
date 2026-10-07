@@ -54,7 +54,7 @@ function confirmList(job) {
   add('Nature of payment', inv.nature_of_payment && meaning('INVOICE', 'nature_of_payment', inv.nature_of_payment), 'INVOICE.0.nature_of_payment');
   add('Payment period (days)', inv.payment_period_days, 'INVOICE.0.payment_period_days');
   if (up(inv.invoice_currency) !== 'INR') {
-    add(`Exchange rate (1 ${up(inv.invoice_currency) || 'FC'} in INR)`, ex.rate, 'EXCHANGE.0.rate', 'Worked out from the invoice INR total; use the notified rate for the date of filing.');
+    add(`Exchange rate (1 ${up(inv.invoice_currency) || 'FC'} in INR)`, ex.rate && prov['EXCHANGE.0.rate'] === 'suggested' ? `${ex.rate} (from invoice totals)` : ex.rate, 'EXCHANGE.0.rate', 'Notified rate for the date of filing.');
   }
   const itemRows = [];
   const addItem = (srNo, label, value, provKey, note = '') => {
@@ -131,7 +131,7 @@ export function checklistModel(job, { now = new Date() } = {}) {
     subtitle: 'Draft for CHA confirmation',
     preparedBy: sanitize(s.cbName || ''),
     meta: [
-      ['Job No', blank(s.jobNo) ? '' : `${s.jobNo}/${year}`],
+      ['Job No', blank(s.jobNo) ? 'not set' : `${s.jobNo}/${year}`],
       ['Job date', date(s.jobDate)],
       ['Customs station', blank(s.customHouse) ? '' : `${up(s.customHouse)}${star('settings.customHouse')}`],
       ['Prepared', `${pad(now.getDate())}/${pad(now.getMonth() + 1)}/${now.getFullYear()} ${pad(now.getHours())}:${pad(now.getMinutes())}`],
@@ -260,13 +260,35 @@ export function renderChecklistPdf(jsPDF, autoTable, job, { now = new Date() } =
     y = doc.lastAutoTable.finalY + 3;
   }
 
-  autoTable(doc, {
-    ...base, startY: y,
-    head: [['For the CHA to fill or confirm', 'Value on this checklist', 'Status', 'Note']],
-    body: m.toConfirm.map(r => [r.label, sanitize(r.value), r.status === 'fill' ? 'To fill' : 'Confirm', sanitize(r.note)]),
-    columnStyles: { 0: { cellWidth: 70 }, 1: { cellWidth: 70 }, 2: { cellWidth: 18, fontStyle: 'bold' } },
-  });
-  y = doc.lastAutoTable.finalY + 4;
+  // Two short tables instead of one long one: what the CHA must fill in (two per row), and
+  // the values worked out from the invoice for the CHA to confirm (three per row).
+  const pairs = (list, per) => {
+    const rows = [];
+    for (let i = 0; i < list.length; i += per) rows.push(list.slice(i, i + per));
+    return rows;
+  };
+  const fill = m.toConfirm.filter(r => r.status === 'fill');
+  const confirm = m.toConfirm.filter(r => r.status === 'confirm');
+  const half2 = (W - 2 * M) / 2;
+  if (fill.length) {
+    autoTable(doc, {
+      ...base, startY: y, styles: { ...base.styles, cellPadding: 1.1 },
+      head: [[{ content: 'To fill (not on the invoice)', colSpan: 4 }]],
+      body: pairs(fill, 2).map(row => row.flatMap(r => [{ content: r.label, styles: { fontStyle: 'bold' } }, { content: sanitize(r.note), styles: { textColor: 90 } }])),
+      columnStyles: { 0: { cellWidth: half2 * 0.45 }, 1: { cellWidth: half2 * 0.55 }, 2: { cellWidth: half2 * 0.45 }, 3: { cellWidth: half2 * 0.55 } },
+    });
+    y = doc.lastAutoTable.finalY + 3;
+  }
+  if (confirm.length) {
+    const third3 = (W - 2 * M) / 3;
+    autoTable(doc, {
+      ...base, startY: y, styles: { ...base.styles, cellPadding: 1.1 },
+      head: [[{ content: 'Please confirm (worked out from the invoice)', colSpan: 6 }]],
+      body: pairs(confirm, 3).map(row => row.flatMap(r => [{ content: r.label, styles: { textColor: 80 } }, { content: sanitize(r.value), styles: { fontStyle: 'bold' } }])),
+      columnStyles: Object.fromEntries([0, 1, 2, 3, 4, 5].map(c => [c, { cellWidth: c % 2 ? third3 * 0.42 : third3 * 0.58 }])),
+    });
+    y = doc.lastAutoTable.finalY + 4;
+  }
 
   if (y > H - 40) { doc.addPage(); y = 16; }
   doc.setFontSize(8); doc.setFont('helvetica', 'normal');
@@ -286,7 +308,8 @@ export function renderChecklistPdf(jsPDF, autoTable, job, { now = new Date() } =
     doc.setPage(i);
     doc.setFontSize(7); doc.setTextColor(90);
     doc.text('* worked out from the invoice (not printed on it): please confirm.  Prepared by reading the invoice automatically; ICES computes the final FOB and benefits.', M, H - 6);
-    doc.text(`Job ${job.settings?.jobNo || '-'}  -  page ${i} of ${pages}`, W - M, H - 6, { align: 'right' });
+    const ref = job.settings?.jobNo ? `Job ${job.settings.jobNo}` : `Invoice ${job.records.INVOICE?.[0]?.invoice_no || ''}`.trim();
+    doc.text(`${sanitize(ref)}  -  page ${i} of ${pages}`, W - M, H - 6, { align: 'right' });
     doc.setTextColor(20);
   }
   return doc;

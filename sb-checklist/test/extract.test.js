@@ -235,7 +235,7 @@ test('checklist PDF renders and carries the key values', async () => {
   const bytes = new Uint8Array(doc.output('arraybuffer'));
   const back = await readPdf(pdfjs, bytes);
   assert.ok(back.numPages >= 1);
-  for (const s of ['CHECKLIST FOR SHIPPING BILL', 'DEMO FORWARDERS', 'DF/101/26-27', '62,29,350.00', 'For the CHA to fill or confirm', 'PQRSX6789K']) {
+  for (const s of ['CHECKLIST FOR SHIPPING BILL', 'DEMO FORWARDERS', 'DF/101/26-27', '62,29,350.00', 'To fill (not on the invoice)', 'Please confirm (worked out from the invoice)', 'PQRSX6789K']) {
     assert.ok(back.text.includes(s), `missing ${s}`);
   }
 });

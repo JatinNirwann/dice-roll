@@ -294,12 +294,61 @@ function reviewPanel(entry) {
     h('p', { class: 'lede' }, 'Check what was read. ', h('span', { class: 'src inv' }, 'invoice'), ' = printed on the invoice, ',
       h('span', { class: 'src sug' }, 'suggested'), ' = worked out (code from a name, rate from totals), ',
       h('span', { class: 'src missing' }, 'missing'), ' = not on the invoice. Missing items are listed on the PDF for the CHA to fill.'),
+    needsBox(entry),
     notes.length ? h('ul', { class: 'issues' }, notes.map(n => h('li', { class: 'warning' }, h('span', { class: 'sev warning' }, 'note'), h('div', {}, n)))) : null,
     groups,
     h('div', { class: 'group-title' }, 'Items'),
     items.length ? h('div', { class: 'records' }, items) : h('p', { class: 'hint' }, 'No item lines were found. Check the invoice is a text PDF; you can still download the checklist and fill items in by hand.'),
     h('div', { class: 'group-title' }, 'Checklist preview'),
     h('div', { id: 'preview', class: 'preview-pages' }));
+}
+
+/** The two things the checklist cannot do without, asked for right on the invoice. */
+function needsBox(entry) {
+  const job = entry.job;
+  const cur = up(job.records.INVOICE?.[0]?.invoice_currency);
+  const ex = (job.records.EXCHANGE || []).find(e => up(e.currency_code) === cur);
+  const needRate = cur && cur !== 'INR' && blank(ex?.rate);
+  const needJob = blank(job.settings.jobNo);
+  if (!needRate && !needJob) return null;
+  const parts = [];
+  if (needJob) {
+    const id = 'need-job';
+    parts.push(h('div', { class: 'field' }, h('label', { for: id }, 'Job number'),
+      h('input', { id, type: 'text', inputmode: 'numeric', placeholder: 'e.g. 1325' })));
+  }
+  if (needRate) {
+    const id = 'need-rate';
+    parts.push(h('div', { class: 'field' }, h('label', { for: id }, `${cur} exchange rate (INR)`),
+      h('input', { id, type: 'text', inputmode: 'decimal', placeholder: 'notified rate, e.g. 95.10' })),
+    h('label', { class: 'check' }, h('input', { id: 'need-rate-all', type: 'checkbox', checked: true }), ` Use for every ${cur} invoice`));
+  }
+  const apply = () => {
+    const jobNo = document.getElementById('need-job')?.value.trim();
+    const rate = document.getElementById('need-rate')?.value.trim();
+    if (needJob && jobNo) {
+      job.settings.jobNo = jobNo;
+      (job.extra.provenance ||= {})['settings.jobNo'] = 'entered';
+      if (/^\d+$/.test(jobNo) && blank(state.settings.nextJobNo)) state.settings.nextJobNo = String(Number(jobNo) + 1);
+    }
+    if (needRate && rate) {
+      const targets = document.getElementById('need-rate-all')?.checked ? state.invoices.map(x => x.job) : [job];
+      if (document.getElementById('need-rate-all')?.checked) state.settings.rates[cur] = rate;
+      for (const j of targets) {
+        if (up(j.records.INVOICE?.[0]?.invoice_currency) !== cur) continue;
+        const prov = (j.extra.provenance ||= {});
+        let e = (j.records.EXCHANGE ||= []).find(x => up(x.currency_code) === cur);
+        if (!e) { e = { currency_code: cur, is_standard_currency: 'Y' }; j.records.EXCHANGE.push(e); }
+        if (j === job || blank(e.rate) || prov['EXCHANGE.0.rate'] === 'suggested') { e.rate = rate; prov['EXCHANGE.0.rate'] = 'entered'; suggestDerived(j); }
+      }
+    }
+    save();
+    render();
+  };
+  return h('div', { class: 'needs' },
+    h('p', { class: 'needs-title' }, needRate ? `Enter the ${cur} rate to get FOB in INR, PMV, drawback and RoDTEP on the checklist.` : 'Give this job a number.'),
+    h('div', { class: 'grid' }, parts),
+    h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'button', onClick: apply }, 'Apply')));
 }
 
 function removeEntry(entry) {
