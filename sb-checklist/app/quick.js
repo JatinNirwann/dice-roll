@@ -1,0 +1,345 @@
+// Invoice -> checklist PDF. Drop export invoices (PDF); each is read automatically by rules
+// (no AI, nothing leaves the browser), shown for review, and turned into a checklist PDF for
+// the CHA to confirm.
+
+import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
+import * as pdfWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
+import { jsPDF } from 'jspdf';
+import { autoTable } from 'jspdf-autotable';
+import { readPdf } from '../src/pdftext.js';
+import { extractInvoice } from '../src/extract.js';
+import { invoiceToJob } from '../src/invoice2job.js';
+import { renderChecklistPdf, checklistModel } from '../src/checklist-pdf.js';
+import { computeJob } from '../src/compute.js';
+import { normalizeJob } from '../src/job.js';
+import { tableByTag } from '../src/flatfile.js';
+import { inr } from '../src/format.js';
+import { h, saveFile, debounce, toast, store, hosted } from './dom.js';
+
+// pdf.js runs its parser on the page itself: no separate worker file to load.
+globalThis.pdfjsWorker = pdfWorker;
+
+const KEY = 'sb-checklist:invoices:v1';
+const blank = (v) => v === undefined || v === null || String(v).trim() === '';
+const up = (v) => String(v ?? '').trim().toUpperCase();
+const allowed = (tag, id) => tableByTag[tag].fields.find(f => f.id === id)?.allowed || [];
+
+let state = load();
+let busy = false;
+
+function load() {
+  try {
+    const raw = JSON.parse(store.get(KEY) || 'null');
+    if (raw && Array.isArray(raw.invoices)) {
+      raw.invoices = raw.invoices.map(x => ({ ...x, job: normalizeJob(x.job) }));
+      return { settings: { preparedBy: '', nextJobNo: '', chaLicence: '', ...raw.settings }, invoices: raw.invoices, selected: raw.selected ?? null };
+    }
+  } catch { /* start fresh */ }
+  return { settings: { preparedBy: '', nextJobNo: '', chaLicence: '' }, invoices: [], selected: null };
+}
+const save = debounce(() => store.set(KEY, JSON.stringify(state)), 300);
+const current = () => state.invoices.find(x => x.id === state.selected) || null;
+
+// ---------------------------------------------------------------------------------
+// reading invoices
+
+async function importFiles(files) {
+  if (busy) return;
+  busy = true;
+  const list = [...files].filter(f => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+  if (!list.length) { toast('Choose PDF invoices'); busy = false; return; }
+  for (const file of list) {
+    setStatus(`Reading ${file.name}…`);
+    try {
+      const pdf = await readPdf(pdfjs, new Uint8Array(await file.arrayBuffer()));
+      const data = extractInvoice(pdf);
+      const jobNo = state.settings.nextJobNo;
+      const job = invoiceToJob(data, { jobNo, cbName: state.settings.preparedBy, fileName: file.name });
+      if (!pdf.hasText) job.extra.invoice.notes.push('This PDF has no text layer (it is a scanned image), so nothing could be read automatically. Type the details, or ask the exporter for the PDF from their billing software.');
+      if (state.settings.chaLicence) { job.records.SB[0].cha_license_no = state.settings.chaLicence; job.extra.provenance['SB.cha_license_no'] = 'entered'; }
+      const invNo = job.records.INVOICE[0].invoice_no;
+      if (invNo && state.invoices.some(x => x.job.records.INVOICE?.[0]?.invoice_no === invNo)) toast(`Invoice ${invNo} was already imported; added again.`);
+      const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+      state.invoices.push({ id, fileName: file.name, job });
+      state.selected = id;
+      if (/^\d+$/.test(jobNo)) state.settings.nextJobNo = String(Number(jobNo) + 1);
+    } catch (e) {
+      toast(`Could not read ${file.name}: ${e?.message || e}`);
+    }
+  }
+  busy = false;
+  save();
+  render();
+}
+
+// ---------------------------------------------------------------------------------
+// field access by path: "settings.jobNo", "SB.iec", "INVOICE.invoice_no", "EXCHANGE.rate"
+
+function provKey(path) {
+  const [t, f] = path.split('.');
+  if (t === 'settings') return path;
+  if (t === 'SB') return `SB.${f}`;
+  return `${t}.0.${f}`;
+}
+function getRec(job, t) {
+  if (t === 'settings') return job.settings;
+  job.records[t] ||= [];
+  if (!job.records[t][0]) job.records[t][0] = t === 'INVOICE' ? { invoice_sr_no: '1' } : t === 'EXCHANGE' ? { currency_code: job.records.INVOICE?.[0]?.invoice_currency || '', is_standard_currency: 'Y' } : {};
+  return job.records[t][0];
+}
+
+function badge(job, key, value) {
+  const how = job.extra?.provenance?.[key];
+  if (blank(value)) return h('span', { class: 'src missing', title: 'Not on the invoice: fill in or leave for the CHA' }, 'missing');
+  if (how === 'invoice') return h('span', { class: 'src inv', title: 'Read from the invoice' }, 'invoice');
+  if (how === 'suggested') return h('span', { class: 'src sug', title: 'Worked out from the invoice: confirm' }, 'suggested');
+  return h('span', { class: 'src ent', title: 'Entered by you' }, 'entered');
+}
+
+function input(job, rec, field, key, opts = {}) {
+  const id = `q-${key.replace(/[^\w]/g, '_')}`;
+  const value = rec[field] ?? '';
+  const holder = h('span');
+  const refresh = () => holder.replaceChildren(badge(job, key, rec[field]));
+  const onChange = (e) => {
+    rec[field] = e.target.value;
+    (job.extra.provenance ||= {})[key] = 'entered';
+    if (opts.onChange) opts.onChange(e.target.value);
+    refresh();
+    changed();
+  };
+  let el;
+  if (opts.options) {
+    el = h('select', { id, onChange }, h('option', { value: '' }, ''), opts.options.map(a => h('option', { value: a.code }, a.meaning ? `${a.code} · ${a.meaning}` : a.code)));
+    if (value && !opts.options.some(a => a.code === value)) el.append(h('option', { value }, value));
+    el.value = value;
+  } else {
+    el = h('input', { id, type: opts.type || 'text', value, class: opts.code ? 'code' : null, inputmode: opts.num ? 'decimal' : null, autocomplete: 'off', spellcheck: 'false', onInput: onChange, placeholder: opts.placeholder || null });
+  }
+  refresh();
+  return h('div', { class: `field${opts.wide ? ' wide' : ''}` }, h('label', { for: id }, opts.label, holder), el, opts.hint ? h('div', { class: 'hint' }, opts.hint) : null);
+}
+
+const f = (path, label, opts = {}) => ({ path, label, ...opts });
+const GROUPS = [
+  { title: 'Job', fields: [
+    f('settings.jobNo', 'Job number', { num: true }), f('settings.jobDate', 'Job date', { type: 'date' }),
+    f('settings.customHouse', 'Customs station code', { code: true, hint: 'e.g. INTKD6, INNSA1, INDEL4' }), f('SB.cha_license_no', 'CHA licence number', { code: true }),
+  ] },
+  { title: 'Exporter', fields: [
+    f('SB.exporter_name', 'Exporter name', { wide: true }), f('SB.iec', 'IEC', { code: true }), f('SB.gstn_id', 'GSTIN', { code: true }),
+    f('SB.ad_code', 'AD code', { code: true }), f('SB.exporter_class', 'Exporter class', { options: allowed('SB', 'exporter_class') }),
+    f('SB.exporter_type', 'Exporter type', { options: allowed('SB', 'exporter_type') }), f('SB.state_of_origin', 'State of origin (code)', { code: true, hint: 'GST state code, e.g. 07 Delhi' }),
+  ] },
+  { title: 'Consignee and buyer', fields: [
+    f('SB.consignee_name', 'Consignee name', { wide: true }), f('SB.consignee_country', 'Consignee country', { code: true }),
+    f('INVOICE.buyer_name', 'Buyer name', { wide: true, hint: 'The Shipping Bill holds 35 characters; the checklist prints the full name.' }),
+  ] },
+  { title: 'Shipment', fields: [
+    f('SB.port_of_loading', 'Port of loading', { code: true, port: true }), f('SB.port_of_discharge', 'Port of discharge', { code: true, port: true }),
+    f('SB.country_of_discharge', 'Country of discharge', { code: true }), f('SB.port_of_final_destination', 'Final destination port', { code: true, port: true }),
+    f('SB.country_of_final_destination', 'Country of final destination', { code: true }), f('SB.nature_of_cargo', 'Nature of cargo', { options: allowed('SB', 'nature_of_cargo') }),
+    f('SB.total_packages', 'Total packages', { num: true }), f('SB.gross_weight', 'Gross weight (kg)', { num: true }), f('SB.net_weight', 'Net weight (kg)', { num: true }),
+  ] },
+  { title: 'Invoice', fields: [
+    f('INVOICE.invoice_no', 'Invoice number', { code: true }), f('INVOICE.invoice_date', 'Invoice date', { type: 'date' }),
+    f('INVOICE.invoice_currency', 'Currency', { code: true, onChange: 'currency' }), f('INVOICE.nature_of_contract', 'Terms', { options: allowed('INVOICE', 'nature_of_contract') }),
+    f('INVOICE.add_freight', 'Unit price includes', { options: allowed('INVOICE', 'add_freight') }), f('INVOICE.nature_of_payment', 'Payment', { options: allowed('INVOICE', 'nature_of_payment') }),
+    f('INVOICE.payment_period_days', 'Payment period (days)', { num: true }), f('EXCHANGE.rate', 'Exchange rate (INR)', { num: true, hint: 'Notified rate for 1 unit of the invoice currency' }),
+  ] },
+];
+
+const ITEM_FIELDS = [
+  { id: 'description_1', label: 'Description', wide: true }, { id: 'ritc_code', label: 'RITC (8 digits)', code: true },
+  { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit (UQC)', code: true, sync: 'unit_of_rate' },
+  { id: 'unit_price', label: 'Unit price', num: true }, { id: 'scheme_code', label: 'Scheme code', code: true, hint: '19 drawback, 00 free' },
+  { id: 'end_use', label: 'End use', code: true }, { id: 'pmv', label: 'Present market value (INR)', num: true },
+  { id: 'reward_item', label: 'RoDTEP claim', options: allowed('ITEM', 'reward_item') }, { id: 'igst_payment_status', label: 'IGST status', options: allowed('ITEM', 'igst_payment_status') },
+  { id: 'taxable_value', label: 'Taxable value (INR)', num: true }, { id: 'igst_amount', label: 'IGST amount (INR)', num: true },
+];
+
+function itemCard(job, it, n) {
+  const k = `${Number(it.invoice_sr_no)}/${Number(it.item_sr_no)}`;
+  const extra = ((job.extra.items ||= {})[k] ||= {});
+  const dbkRows = (job.records.DBK ||= []);
+  let dbk = dbkRows.find(d => `${Number(d.invoice_sr_no)}/${Number(d.item_sr_no)}` === k);
+  const dbkProxy = { get dbk_serial_no() { return dbk?.dbk_serial_no || ''; }, set dbk_serial_no(v) {
+    if (!dbk && v) { dbk = { invoice_sr_no: it.invoice_sr_no, item_sr_no: it.item_sr_no, dbk_quantity: it.quantity || '' }; dbkRows.push(dbk); }
+    if (dbk) dbk.dbk_serial_no = v;
+  } };
+  const xInput = (key, label, hint) => input(job, extra, key, `extra.items.${k}.${key}`, { label, num: true, hint });
+  const calc = h('div', { class: 'calc' });
+  liveCalcs.push(() => {
+    const c = computeJob(job).items.find(i => i.key === k);
+    calc.replaceChildren(...[['Value', c?.valueFc], ['FOB (INR)', c?.fobInr], ['IGST at rate', c?.igstExpected], ['Drawback est.', c?.dbkInr], ['RoDTEP est.', c?.rodtepInr]]
+      .filter(([, v]) => v).map(([l, v]) => h('span', {}, `${l} `, h('b', {}, inr(v)))));
+  });
+  return h('div', { class: 'record' },
+    h('div', { class: 'record-head' }, h('h3', {}, `Item ${it.item_sr_no}`)), calc,
+    h('div', { class: 'grid' },
+      ITEM_FIELDS.map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, { ...d, onChange: d.sync ? (v) => { it[d.sync] = v; } : null })),
+      input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'Drawback serial no.', code: true, hint: 'e.g. 640402B' }),
+      xInput('dbkRate', 'Drawback rate (INR per unit)'), xInput('dbkPercent', 'Drawback rate (% of FOB)'),
+      xInput('rodtepPercent', 'RoDTEP rate (% of FOB)'), xInput('igstRate', 'IGST rate %')));
+}
+
+// ---------------------------------------------------------------------------------
+// screens
+
+const app = document.getElementById('app');
+const liveCalcs = [];
+let statusEl;
+function setStatus(t) { if (statusEl) statusEl.textContent = t; }
+
+function settingsPanel() {
+  const st = state.settings;
+  const set = (k, label, hint) => {
+    const id = `s-${k}`;
+    return h('div', { class: 'field' }, h('label', { for: id }, label), h('input', { id, type: 'text', value: st[k] || '', class: k === 'chaLicence' ? 'code' : null, onInput: (e) => { st[k] = e.target.value; save(); } }), hint ? h('div', { class: 'hint' }, hint) : null);
+  };
+  return h('details', { class: 'child', open: !state.invoices.length || null },
+    h('summary', {}, 'Your details (kept for every invoice)'),
+    h('div', { class: 'grid' },
+      set('preparedBy', 'Prepared by (your company)', 'Printed on the checklist.'),
+      set('nextJobNo', 'Next job number', 'Each imported invoice takes the next number.'),
+      set('chaLicence', 'CHA licence number (optional)', 'e.g. ABCDE1234FCH001')));
+}
+
+function dropZone() {
+  const inputEl = h('input', { id: 'invoice-files', type: 'file', accept: 'application/pdf,.pdf', multiple: true, hidden: true, onChange: (e) => { importFiles(e.target.files); e.target.value = ''; } });
+  const compact = state.invoices.length > 0;
+  const zone = h('div', { class: `dropzone${compact ? ' compact' : ' big'}`,
+    onDragover: (e) => { e.preventDefault(); zone.classList.add('over'); },
+    onDragleave: () => zone.classList.remove('over'),
+    onDrop: (e) => { e.preventDefault(); zone.classList.remove('over'); importFiles(e.dataTransfer.files); } },
+  h('p', { class: 'drop-title' }, compact ? 'Add more invoices' : 'Drop export invoices (PDF) here'),
+  h('p', { class: 'hint' }, 'Read automatically on this computer. Nothing is uploaded.'),
+  h('label', { for: 'invoice-files', class: `btn${compact ? '' : ' primary'}` }, 'Choose invoice PDFs'), inputEl);
+  statusEl = h('p', { class: 'hint', role: 'status' });
+  return h('section', { class: 'panel' }, zone, statusEl);
+}
+
+function invoiceList() {
+  if (!state.invoices.length) return null;
+  return h('nav', { class: 'rail', 'aria-label': 'Imported invoices' },
+    state.invoices.map(x => {
+      const inv = x.job.records.INVOICE?.[0] || {};
+      const counts = statusCounts(x.job);
+      return h('button', { type: 'button', 'aria-current': x.id === state.selected ? 'true' : null, onClick: () => { state.selected = x.id; save(); render(); } },
+        h('span', {}, h('b', {}, `Job ${x.job.settings.jobNo || '—'}`), h('br'), h('span', { class: 'muted mono' }, inv.invoice_no || x.fileName)),
+        counts.fill ? h('span', { class: 'count bad', title: 'to fill' }, counts.fill) : null);
+    }));
+}
+
+function statusCounts(job) {
+  const m = checklistModel(job);
+  return { fill: m.toConfirm.filter(r => r.status === 'fill').length, confirm: m.toConfirm.filter(r => r.status === 'confirm').length, checks: m.checks.length };
+}
+
+function reviewPanel(entry) {
+  const job = entry.job;
+  liveCalcs.length = 0;
+  const names = (job.extra.names ||= {});
+  const groups = GROUPS.map(g => h('div', {},
+    h('div', { class: 'group-title' }, g.title),
+    h('div', { class: 'grid' }, g.fields.flatMap(d => {
+      const [t, field] = d.path.split('.');
+      const rec = getRec(job, t);
+      const opts = { ...d };
+      if (d.onChange === 'currency') opts.onChange = (v) => { getRec(job, 'EXCHANGE').currency_code = up(v); };
+      else delete opts.onChange;
+      const el = input(job, rec, field, provKey(d.path), opts);
+      if (!d.port) return [el];
+      const code = up(rec[field]);
+      return [el, h('div', { class: 'field' }, h('label', { for: `pn-${field}` }, 'Port name on checklist'),
+        h('input', { id: `pn-${field}`, type: 'text', value: code ? names[code] || '' : '', onInput: (e) => { const c = up(rec[field]); if (c) { names[c] = e.target.value; changed(); } } }))];
+    }))));
+  const items = (job.records.ITEM || []).map((it, n) => itemCard(job, it, n));
+  const notes = job.extra.invoice?.notes || [];
+  return h('section', { class: 'panel' },
+    h('div', { class: 'panel-head' },
+      h('h2', {}, `Job ${job.settings.jobNo || '—'}`, h('span', { class: 'muted' }, ` · ${entry.fileName}`)),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn primary', type: 'button', onClick: () => downloadPdf(entry) }, 'Download checklist PDF'),
+        h('button', { class: 'btn danger', type: 'button', onClick: () => removeEntry(entry) }, 'Remove'))),
+    h('p', { class: 'lede' }, 'Check what was read. ', h('span', { class: 'src inv' }, 'invoice'), ' = printed on the invoice, ',
+      h('span', { class: 'src sug' }, 'suggested'), ' = worked out (code from a name, rate from totals), ',
+      h('span', { class: 'src missing' }, 'missing'), ' = not on the invoice. Missing items are listed on the PDF for the CHA to fill.'),
+    notes.length ? h('ul', { class: 'issues' }, notes.map(n => h('li', { class: 'warning' }, h('span', { class: 'sev warning' }, 'note'), h('div', {}, n)))) : null,
+    groups,
+    h('div', { class: 'group-title' }, 'Items'),
+    items.length ? h('div', { class: 'records' }, items) : h('p', { class: 'hint' }, 'No item lines were found. Check the invoice is a text PDF; you can still download the checklist and fill items in by hand.'),
+    h('div', { class: 'group-title' }, 'Checklist preview'),
+    h('div', { id: 'preview', class: 'preview-pages' }));
+}
+
+function removeEntry(entry) {
+  state.invoices = state.invoices.filter(x => x !== entry);
+  state.selected = state.invoices[state.invoices.length - 1]?.id ?? null;
+  save();
+  render();
+}
+
+function buildPdf(entry) {
+  return renderChecklistPdf(jsPDF, autoTable, entry.job, { now: new Date() });
+}
+
+async function downloadPdf(entry) {
+  const doc = buildPdf(entry);
+  const inv = entry.job.records.INVOICE?.[0]?.invoice_no;
+  const name = `Checklist ${entry.job.settings.jobNo || ''} ${inv ? inv.replace(/[^\w-]+/g, '-') : ''}`.trim().replace(/\s+/g, '_') + '.pdf';
+  const r = await saveFile(name, doc.output('blob'), 'application/pdf');
+  if (!r.saved && r.code !== 'declined') toast('Saving is not available here.');
+}
+
+let previewTimer;
+function schedulePreview(entry) {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(async () => {
+    const box = document.getElementById('preview');
+    if (!box || current() !== entry) return;
+    try {
+      const data = new Uint8Array(buildPdf(entry).output('arraybuffer'));
+      const pdf = await pdfjs.getDocument({ data, isEvalSupported: false, verbosity: 0 }).promise;
+      const canvases = [];
+      for (let p = 1; p <= pdf.numPages; p++) {
+        const page = await pdf.getPage(p);
+        const width = Math.min(box.clientWidth || 900, 1100);
+        const vp = page.getViewport({ scale: (width / page.getViewport({ scale: 1 }).width) * (window.devicePixelRatio || 1) });
+        const c = h('canvas', { width: Math.ceil(vp.width), height: Math.ceil(vp.height), 'aria-label': `Checklist page ${p}` });
+        c.style.width = '100%';
+        await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+        canvases.push(c);
+      }
+      if (current() === entry) box.replaceChildren(...canvases);
+    } catch (e) {
+      box.replaceChildren(h('p', { class: 'hint' }, `Preview not available (${e?.message || e}). The PDF download still works.`));
+    }
+  }, 350);
+}
+
+const changed = debounce(() => {
+  save();
+  liveCalcs.forEach(fn => fn());
+  const entry = current();
+  if (entry) schedulePreview(entry);
+  document.querySelector('.rail')?.replaceWith(invoiceList() || h('nav', { class: 'rail' }));
+}, 250);
+
+function render() {
+  const entry = current();
+  const scrollY = window.scrollY;
+  const head = h('header', { class: 'topbar' },
+    h('div', { class: 'brand' }, h('h1', {}, 'SB Checklist'), h('span', { class: 'job' }, 'Invoice to checklist PDF')),
+    h('div', { class: 'spacer' }),
+    state.invoices.length ? h('span', { class: 'chip' }, `${state.invoices.length} invoice${state.invoices.length > 1 ? 's' : ''}`) : null);
+  const main = h('main', { id: 'main' }, settingsPanel(), dropZone(), entry ? reviewPanel(entry) : null);
+  app.replaceChildren(head, h('div', { class: `shell${state.invoices.length ? '' : ' single'}` }, invoiceList(), main));
+  liveCalcs.forEach(fn => fn());
+  if (entry) schedulePreview(entry);
+  window.scrollTo(0, scrollY);
+}
+
+document.title = 'SB Checklist';
+render();
+if (hosted) document.documentElement.dataset.hosted = '1';

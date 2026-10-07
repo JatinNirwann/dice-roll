@@ -209,3 +209,21 @@ table.edit th { white-space: nowrap; }
 table.edit .field.cell { min-width: 96px; }
 table.edit .field.cell select { min-width: 140px; }
 table.edit .field.cell .msg { font-size: 0.72rem; max-width: 220px; }
+
+/* ---- invoice to checklist ----------------------------------------------------- */
+.shell.single { grid-template-columns: minmax(0, 1fr); max-width: 980px; }
+.dropzone.big { display: flex; flex-direction: column; align-items: center; gap: var(--s2); padding: var(--s6) var(--s4); }
+.drop-title { font-family: var(--font-display); font-size: 1.15rem; font-weight: 700; color: var(--ink); margin: 0; }
+.dropzone p { margin: 0; }
+.src { display: inline-block; font-size: 0.66rem; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; padding: 0 6px; border-radius: 999px; margin-left: auto; line-height: 1.6; }
+.lede .src { margin-left: 0; }
+.src.inv { background: var(--ok-soft); color: var(--ok); }
+.src.sug { background: var(--warn-soft); color: var(--warn); }
+.src.missing { background: var(--bad-soft); color: var(--bad); }
+.src.ent { background: var(--stamp-soft); color: var(--stamp); }
+.field label .src { font-family: var(--font-body); }
+.preview-pages { display: flex; flex-direction: column; gap: var(--s3); }
+.preview-pages canvas { border: 1px solid var(--rule); border-radius: 4px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+.rail button b { font-weight: 700; }
+.dropzone.compact { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s3); padding: var(--s3) var(--s4); text-align: left; }
+.dropzone.compact .drop-title { font-size: 1rem; }

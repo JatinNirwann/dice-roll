@@ -1,0 +1,147 @@
+// Turns what extract.js read from an invoice into a job (the same shape the rest of the tool
+// uses), and records where each value came from: job.extra.provenance["SB.iec"] = "invoice"
+// (printed on the invoice), "suggested" (worked out from it, for the CHA to confirm). Fields
+// with neither are missing and are listed on the checklist for the CHA to fill in.
+
+import { emptyJob } from './job.js';
+import { STANDARD_CURRENCIES } from './lookups.js';
+
+/** Split text into pieces of at most `n` characters at word boundaries. */
+export function chunk(text, n) {
+  const words = String(text ?? '').replace(/\s+/g, ' ').trim().split(' ').filter(Boolean);
+  const out = [];
+  let cur = '';
+  for (const w of words) {
+    if (!cur) cur = w.slice(0, n);
+    else if ((`${cur} ${w}`).length <= n) cur = `${cur} ${w}`;
+    else { out.push(cur); cur = w.slice(0, n); }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** Address lines packed into fields of `n` characters (`count` fields). */
+function packAddress(lines, n, count) {
+  const out = [];
+  for (const line of lines) {
+    const pieces = chunk(line.replace(/,\s*$/, ''), n);
+    for (const p of pieces) {
+      if (out.length && (`${out[out.length - 1]}, ${p}`).length <= n) out[out.length - 1] = `${out[out.length - 1]}, ${p}`;
+      else out.push(p);
+    }
+  }
+  return out.slice(0, count);
+}
+
+export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId = '', fileName = '', today = new Date() } = {}) {
+  const job = emptyJob(today);
+  const prov = {};
+  const p = data.provenance || {};
+  const from = (path, fallback = 'invoice') => p[path] || fallback;
+  const put = (rec, field, value, provKey, how) => {
+    if (value === null || value === undefined || value === '') return;
+    rec[field] = String(value);
+    prov[provKey] = how;
+  };
+
+  Object.assign(job.settings, { jobNo: String(jobNo || ''), cbName, filerId });
+  if (jobDate) job.settings.jobDate = jobDate;
+  const loading = data.shipment?.loadingPort;
+  if (loading?.code?.startsWith('IN')) { job.settings.customHouse = loading.code; prov['settings.customHouse'] = 'suggested'; }
+
+  // ---- exporter, consignee, shipment ---------------------------------------------------
+  const sb = {};
+  const e = data.exporter || {};
+  put(sb, 'exporter_name', e.name?.slice(0, 50), 'SB.exporter_name', from('exporter.name'));
+  const ea = packAddress(e.address || [], 35, 2);
+  ea.forEach((a, i) => put(sb, `exporter_address${i + 1}`, a, `SB.exporter_address${i + 1}`, from('exporter.address')));
+  put(sb, 'exporter_city', e.city, 'SB.exporter_city', from('exporter.city', 'suggested'));
+  put(sb, 'exporter_state', e.state?.slice(0, 25), 'SB.exporter_state', from('exporter.state', 'suggested'));
+  put(sb, 'exporter_pin', e.pin, 'SB.exporter_pin', from('exporter.pin'));
+  put(sb, 'iec', e.iec, 'SB.iec', from('exporter.iec'));
+  put(sb, 'ad_code', e.adCode, 'SB.ad_code', from('exporter.adCode'));
+  if (e.gstin) {
+    put(sb, 'gstn_type', 'GSN', 'SB.gstn_type', 'suggested');
+    put(sb, 'gstn_id', e.gstin, 'SB.gstn_id', from('exporter.gstin'));
+    put(sb, 'state_of_origin', e.gstin.slice(0, 2), 'SB.state_of_origin', 'suggested');
+  }
+  put(sb, 'branch_sr_no', '0', 'SB.branch_sr_no', 'suggested');
+  put(sb, 'exporter_type', 'P', 'SB.exporter_type', 'suggested');
+
+  const c = data.consignee || {};
+  put(sb, 'consignee_name', c.name?.slice(0, 35), 'SB.consignee_name', from('consignee.name'));
+  packAddress(c.address || [], 35, 4).forEach((a, i) => put(sb, `consignee_address${i + 1}`, a, `SB.consignee_address${i + 1}`, from('consignee.address')));
+  const s = data.shipment || {};
+  put(sb, 'consignee_country', c.country || s.countryOfFinalDestination, 'SB.consignee_country', 'suggested');
+  put(sb, 'port_of_loading', loading?.code, 'SB.port_of_loading', 'suggested');
+  put(sb, 'port_of_discharge', s.dischargePort?.code, 'SB.port_of_discharge', 'suggested');
+  put(sb, 'country_of_discharge', s.dischargePort?.country || s.countryOfFinalDestination, 'SB.country_of_discharge', 'suggested');
+  put(sb, 'port_of_final_destination', s.finalDestination?.code, 'SB.port_of_final_destination', 'suggested');
+  put(sb, 'country_of_final_destination', s.countryOfFinalDestination || s.finalDestination?.country, 'SB.country_of_final_destination', 'suggested');
+  put(sb, 'total_packages', s.packages, 'SB.total_packages', from('shipment.packages'));
+  put(sb, 'gross_weight', s.grossWeight, 'SB.gross_weight', from('shipment.grossWeight'));
+  put(sb, 'net_weight', s.netWeight, 'SB.net_weight', from('shipment.netWeight'));
+  put(sb, 'unit_of_measurement', s.weightUnit, 'SB.unit_of_measurement', from('shipment.weightUnit', 'suggested'));
+  job.records.SB = [sb];
+
+  // ---- invoice and exchange rate --------------------------------------------------------------
+  const iv = data.invoice || {};
+  const inv = { invoice_sr_no: '1' };
+  put(inv, 'invoice_no', iv.number?.slice(0, 17), 'INVOICE.0.invoice_no', from('invoice.number'));
+  put(inv, 'invoice_date', iv.date, 'INVOICE.0.invoice_date', from('invoice.date'));
+  put(inv, 'invoice_currency', iv.currency, 'INVOICE.0.invoice_currency', from('invoice.currency'));
+  put(inv, 'nature_of_contract', iv.terms, 'INVOICE.0.nature_of_contract', from('invoice.terms'));
+  if (iv.terms) put(inv, 'add_freight', { FOB: 'N', CIF: 'B', CF: 'F', CI: 'I' }[iv.terms], 'INVOICE.0.add_freight', 'suggested');
+  const b = data.buyer?.name ? data.buyer : c;
+  const bp = data.buyer?.name ? 'buyer' : 'consignee';
+  put(inv, 'buyer_name', b.name?.slice(0, 35), 'INVOICE.0.buyer_name', from(`${bp}.name`));
+  packAddress(b.address || [], 35, 4).forEach((a, i) => put(inv, `buyer_address${i + 1}`, a, `INVOICE.0.buyer_address${i + 1}`, from(`${bp}.address`)));
+  put(inv, 'nature_of_payment', iv.paymentNature, 'INVOICE.0.nature_of_payment', from('invoice.paymentNature'));
+  put(inv, 'payment_period_days', iv.paymentDays, 'INVOICE.0.payment_period_days', from('invoice.paymentDays'));
+  job.records.INVOICE = [inv];
+
+  job.records.EXCHANGE = [];
+  if (iv.currency && iv.currency !== 'INR') {
+    const ex = { currency_code: iv.currency, is_standard_currency: STANDARD_CURRENCIES.has(iv.currency) ? 'Y' : 'N' };
+    prov['EXCHANGE.0.is_standard_currency'] = 'suggested';
+    put(ex, 'rate', data.exchangeRate, 'EXCHANGE.0.rate', from('exchangeRate', 'suggested'));
+    job.records.EXCHANGE = [ex];
+  }
+
+  // ---- items ------------------------------------------------------------------------------------
+  job.records.ITEM = [];
+  job.extra.items = {};
+  (data.items || []).forEach((it, n) => {
+    const r = { invoice_sr_no: '1', item_sr_no: String(n + 1), no_of_units: '1' };
+    const pp = (k) => from(`items.${n}.${k}`);
+    put(r, 'ritc_code', it.hsn, `ITEM.${n}.ritc_code`, pp('hsn'));
+    chunk(it.description, 40).slice(0, 3).forEach((d, i) => put(r, `description_${i + 1}`, d, `ITEM.${n}.description_${i + 1}`, pp('description')));
+    put(r, 'quantity', it.quantity, `ITEM.${n}.quantity`, pp('quantity'));
+    put(r, 'unit_of_measurement', it.unit, `ITEM.${n}.unit_of_measurement`, from(`items.${n}.unit`, 'suggested'));
+    put(r, 'unit_price', it.unitPrice, `ITEM.${n}.unit_price`, pp('unitPrice'));
+    put(r, 'unit_of_rate', it.unit, `ITEM.${n}.unit_of_rate`, from(`items.${n}.unit`, 'suggested'));
+    if (it.igstAmount) {
+      put(r, 'igst_payment_status', 'P', `ITEM.${n}.igst_payment_status`, 'suggested');
+      put(r, 'taxable_value', it.amountInr, `ITEM.${n}.taxable_value`, pp('amountInr'));
+      put(r, 'igst_amount', it.igstAmount, `ITEM.${n}.igst_amount`, pp('igstAmount'));
+    }
+    job.records.ITEM.push(r);
+    if (data.igstRate) { job.extra.items[`1/${n + 1}`] = { igstRate: data.igstRate }; prov[`extra.items.1/${n + 1}.igstRate`] = 'invoice'; }
+  });
+
+  job.extra.names = {};
+  for (const port of [loading, s.dischargePort, s.finalDestination]) if (port?.code && port.name) job.extra.names[port.code] = port.name;
+  job.extra.invoice = {
+    fileName,
+    exporterAddress: e.address || [],
+    consigneeAddress: c.address || [],
+    buyer: data.buyer || null,
+    packageNumbers: s.packageNumbers || null,
+    packageKind: s.packageKind || null,
+    termsRaw: iv.termsRaw || null,
+    totals: data.totals || {},
+    notes: data.notes || [],
+  };
+  job.extra.provenance = prov;
+  return job;
+}

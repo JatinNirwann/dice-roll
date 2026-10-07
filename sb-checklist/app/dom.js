@@ -30,12 +30,13 @@ let downloadsCap;
  * viewer confirms each save, and only some extensions are allowed there: other files get
  * ".txt" added. Resolves { saved, filename, code }.
  */
+/** `text` may also be a Blob (e.g. a PDF). */
 export async function saveFile(name, text, type = 'text/plain') {
   if (hosted) {
     downloadsCap ||= window.claude.use('downloads').catch(() => null);
     const dl = await downloadsCap;
     if (dl) {
-      const filename = /\.(json|html|txt|csv|md)$/i.test(name) ? name : `${name}.txt`;
+      const filename = /\.(json|html|txt|csv|md|pdf)$/i.test(name) ? name : `${name}.txt`;
       try {
         await dl.save({ filename, data: text });
         return { saved: true, filename };
@@ -44,7 +45,7 @@ export async function saveFile(name, text, type = 'text/plain') {
       }
     }
   }
-  const blob = new Blob([text], { type: `${type};charset=utf-8` });
+  const blob = text instanceof Blob ? text : new Blob([text], { type: `${type};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const a = h('a', { href: url, download: name });
   document.body.append(a);

@@ -1,12 +1,12 @@
 {
   "name": "sb-checklist",
   "version": "0.1.0",
-  "description": "Prepares an export Shipping Bill checklist and ICEGATE CACHE01 (.sb) flat file for a Customs Broker to check before filing.",
+  "description": "Reads export invoices (PDF) and prepares a Shipping Bill checklist PDF for the CHA to confirm; also prepares the ICEGATE CACHE01 (.sb) file.",
   "type": "module",
   "private": true,
   "license": "UNLICENSED",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13"
   },
   "bin": {
     "sb-checklist": "./cli.mjs"
@@ -17,5 +17,10 @@
   },
   "devDependencies": {
     "esbuild": "0.28.2"
+  },
+  "dependencies": {
+    "jspdf": "4.2.1",
+    "jspdf-autotable": "5.0.8",
+    "pdfjs-dist": "6.4.299"
   }
 }

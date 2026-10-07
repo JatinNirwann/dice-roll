@@ -1,32 +1,46 @@
 # SB Checklist
 
-Prepares an **export Shipping Bill checklist** and the **ICEGATE `CACHE01` flat file (`.sb`)** for a
-Customs Broker (CB) to check, sign and file. It is written for freight forwarders who collect the
-shipment details from the exporter and hand a ready job to their CB.
+Turns an **export invoice (PDF)** into a **Shipping Bill checklist PDF** that a freight forwarder
+can send to the CHA for confirmation.
 
-It does not file anything. The CB still reviews the checklist, signs the `.sb` with their DSC and
-uploads it to ICEGATE.
+- **Automatic, rule-based reading:** no AI and no internet. The invoice is read inside your browser
+  and nothing is uploaded anywhere.
+- **Every value is marked:** *invoice* (printed on the invoice), *suggested* (worked out, such as
+  a port code looked up from the port name or the exchange rate from the INR and USD totals) or
+  *missing* (not on an invoice, such as the scheme code or drawback serial). The PDF lists
+  everything suggested or missing in a **"For the CHA to fill or confirm"** table.
+- **Exact sums:** values in INR are worked out to the paisa and compared with the invoice, so
+  differences such as a taxable value ₹0.01 away from FOB are flagged.
 
 ## Using it
 
-Open **`dist/sb-checklist.html`** in Chrome, Edge or Firefox. It is one file that runs entirely
-in the browser, with no installation, server or internet connection (fonts load from Google when online). No
-shipment data leaves the computer. The draft is kept in that browser as you type; use **Save job
-file** to keep a copy or send it to your CB.
+Open **`dist/sb-checklist.html`** in Chrome, Edge or Firefox. It is a single file that works
+offline. You can double-click it, with nothing to install.
 
-1. **Job**: filing ICEGATE ID (usually the CB's), customs station (e.g. `INTKD6`), job number and date.
-2. **Exporter and shipment**: IEC, GSTIN, AD code, consignee, ports, cargo.
-3. **Invoices and items**: invoice terms, buyer, items (RITC, quantity, price, scheme, IGST),
-   drawback rows, Single Window rows (**Add standard rows** adds STO, DOO, EPT, GCESS, SQC and RDT).
-4. **eSANCHIT documents**: **Add invoice … as a document** pre-fills the row; enter the IRN.
-5. **Containers and packing**: containers, stuffing, packing list, EOU sealing.
-6. **Check and export**: fix any errors, then **Download `<job><year>.sb`**, **Print checklist**
-   (A4 landscape) or save it as HTML.
-7. **Read ICEGATE reply**: open the `.ack` / `.nak` the CB receives to see the SB number or the
-   rejection reasons in plain words.
+1. Under **Your details**, enter your company name and the next job number. Optionally add the
+   CHA licence number. These are remembered.
+2. **Drop the invoice PDFs**, or click *Choose invoice PDFs*. Each invoice becomes a job with the
+   next job number.
+3. Check the form and correct anything that was misread. Fill in what you know; leave the rest
+   for the CHA.
+4. **Download checklist PDF** and send it to the CHA.
 
-**Next job, same exporter** copies the job and clears what changes per shipment: invoice numbers,
-quantities, weights, values, IRNs and containers.
+What is read from the invoice: exporter (name, address, IEC, GSTIN, AD code), consignee, buyer
+(notify party), invoice number and date, currency, terms (FOB/CIF/CFR...), payment (DA/DP/LC/
+advance and days), ports of loading/discharge and final destination, package count and numbers,
+net and gross weight, item lines (description, HSN, quantity, unit, rate, amount, INR value,
+IGST), totals and the IGST rate. Item lines are found arithmetically: any line where *quantity
+× rate = amount*. This works for most invoice layouts.
+
+Limits: the invoice must be a PDF with text, as produced by billing or accounting software. A
+scanned image has no text to read. In that case the tool says so and you type the details in.
+Codes looked up from names (ports, countries, units) are always shown as *suggested*.
+
+## Full Shipping Bill editor (for later)
+
+`dist/sb-editor.html` keeps the complete editor for all 32 parts of the ICEGATE `CACHE01`
+Shipping Bill message. It validates the job and writes the `.sb` flat file. It also reads
+ICEGATE `.ack`/`.nak` replies. The sections below describe that editor.
 
 ## What it checks
 
@@ -88,12 +102,21 @@ publishes a new version, update the JSON and rebuild.
 ## Development
 
 ```sh
-npm install        # esbuild, used only to build the single-file app
-npm test           # node --test
-npm run build      # dist/sb-checklist.html
+npm install        # pdf.js and jsPDF (bundled into the app), esbuild (build only)
+npm test           # node --test (Node 22.13+)
+npm run build      # dist/sb-checklist.html and dist/sb-editor.html
 node scripts/build-spec.mjs   # after editing spec/cache01.json
 ```
 
-Layout: `src/` holds the logic, which has no DOM code and is shared by the app and the CLI
-(`flatfile.js` generator, `validate.js`, `compute.js`, `checklist.js`, `ack.js` reply parser,
-`job.js`). The browser UI is in `app/`, and `examples/sample-job.json` is a fictional job.
+Layout: `src/` holds the logic. It has no DOM code and is shared by the apps and the CLI:
+
+- `pdftext.js`: invoice text with its layout
+- `extract.js`: rule-based reading
+- `lookups.js`: port, country and unit codes
+- `invoice2job.js`
+- `checklist-pdf.js`
+- the `.sb` side: `flatfile.js`, `validate.js`, `compute.js`, `ack.js`, `job.js`
+
+The browser UIs are in `app/`: `quick.js` is the invoice tool and `main.js` is the full
+editor. The tests draw fictional invoices with jsPDF and read them back, so no real invoices
+are kept in the repository.
