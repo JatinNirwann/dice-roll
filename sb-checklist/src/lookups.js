@@ -53,7 +53,7 @@ export const PORTS = {
   INCCU4: ['KOLKATA AIR', 'KOLKATA AIRPORT'], INHYD4: ['HYDERABAD AIR', 'HYDERABAD AIRPORT'],
   INTKD6: ['TUGHLAKABAD', 'TUGHLAQABAD', 'ICD TKD', 'ICD TUGHLAKABAD', 'TKD'], INPPG6: ['PATPARGANJ', 'ICD PATPARGANJ', 'ICD PPG'],
   // foreign ports (UN/LOCODE)
-  MYPKG: ['PORT KLANG', 'PORT KELANG', 'KLANG'], AEJEA: ['JEBEL ALI'], AEDXB: ['DUBAI'], SGSIN: ['SINGAPORE'],
+  MYPKG: ['PORT KELANG', 'PORT KLANG', 'KLANG'], AEJEA: ['JEBEL ALI'], AEDXB: ['DUBAI'], SGSIN: ['SINGAPORE'],
   LKCMB: ['COLOMBO'], BDCGP: ['CHITTAGONG', 'CHATTOGRAM'], SAJED: ['JEDDAH'], SADMM: ['DAMMAM'], QAHMD: ['HAMAD'],
   OMSLL: ['SALALAH'], KWSAA: ['SHUWAIKH'], HKHKG: ['HONG KONG'], CNSHA: ['SHANGHAI'], CNNGB: ['NINGBO'],
   KRPUS: ['BUSAN'], JPTYO: ['TOKYO'], JPYOK: ['YOKOHAMA'], THLCH: ['LAEM CHABANG'], VNSGN: ['HO CHI MINH', 'SAIGON'],
@@ -107,6 +107,17 @@ function lookup(list, text) {
 export const countryCode = (text) => lookup(COUNTRIES, text);
 export const portCode = (text) => lookup(PORTS, text);
 export const uqcOf = (word) => UQC_WORDS[norm(word).replace(/\s/g, '')] || null;
+
+/**
+ * The name a checklist prints for a port code, as the customs port list spells it: Indian
+ * customs stations in capitals (TUGHLAKABAD), foreign ports in title case (Jebel Ali).
+ */
+export function portName(code) {
+  const c = String(code ?? '').trim().toUpperCase();
+  const name = PORTS[c]?.[0];
+  if (!name) return null;
+  return c.startsWith('IN') ? name : name.toLowerCase().replace(/\b[a-z]/g, (ch) => ch.toUpperCase());
+}
 
 /** Currencies the Finance Ministry notifies rates for ("standard" in ICES); others are non-standard. */
 export const STANDARD_CURRENCIES = new Set(['USD', 'EUR', 'GBP', 'JPY', 'CHF', 'AUD', 'CAD', 'SGD', 'AED', 'SAR', 'HKD', 'CNY', 'NZD', 'SEK', 'DKK', 'NOK', 'KWD', 'QAR', 'ZAR', 'TRY', 'KRW', 'BHD']);

@@ -164,6 +164,8 @@ export function extractInvoice(pdf) {
   set(exporter, 'iec', flat.match(/\bI\.?\s*E\.?\s*C\.?(?:\s*(?:NO|CODE|NUMBER))?\.?\s*[:\-–.]*\s*([A-Z0-9]{10})\b/i)?.[1]?.toUpperCase(), 'exporter.iec');
   if (!exporter.iec && exporter.gstin) set(exporter, 'iec', exporter.gstin.slice(2, 12), 'exporter.iec', 'suggested');
   set(exporter, 'adCode', flat.match(/\bA\.?\s*D\.?\s*CODE(?:\s*NO)?\.?\s*[:\-–.]*\s*(\d{7})/i)?.[1], 'exporter.adCode');
+  set(exporter, 'ifsc', flat.match(/\bIFSC(?:\s*CODE)?\s*[:\-–.]*\s*([A-Z]{4}0[A-Z0-9]{6})\b/i)?.[1]?.toUpperCase(), 'exporter.ifsc');
+  set(exporter, 'forexAccount', flat.match(/\b(?:FOREX|EEFC|BANK)\s*A\/?C(?:COUNT)?\s*(?:NO|NUMBER)?\.?\s*[:\-–.]*\s*(\d{9,18})\b/i)?.[1], 'exporter.forexAccount');
 
   // ---- parties -----------------------------------------------------------------------
   const exp = parseAddress(blockAfter(lines, LABELS.exporter, { maxLines: 7 }));

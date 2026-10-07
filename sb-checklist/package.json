@@ -16,11 +16,11 @@
     "build": "node scripts/build.mjs"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "jspdf-autotable": "5.0.8"
   },
   "dependencies": {
     "jspdf": "4.2.1",
-    "jspdf-autotable": "5.0.8",
     "pdfjs-dist": "6.4.299"
   }
 }

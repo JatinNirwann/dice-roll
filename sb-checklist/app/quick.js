@@ -5,12 +5,12 @@
 import * as pdfjs from 'pdfjs-dist/legacy/build/pdf.mjs';
 import * as pdfWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import { jsPDF } from 'jspdf';
-import { autoTable } from 'jspdf-autotable';
 import { readPdf } from '../src/pdftext.js';
 import { extractInvoice } from '../src/extract.js';
 import { invoiceToJob, prepareImportedJob, suggestDerived } from '../src/invoice2job.js';
 import { learn, applyMemory, forget } from '../src/memory.js';
-import { renderChecklistPdf, checklistModel } from '../src/checklist-pdf.js';
+import { checklistModel } from '../src/checklist-pdf.js';
+import { renderChaChecklistPdf } from '../src/checklist-cha.js';
 import { computeJob } from '../src/compute.js';
 import { normalizeJob } from '../src/job.js';
 import { tableByTag } from '../src/flatfile.js';
@@ -220,9 +220,9 @@ function settingsPanel() {
   return h('details', { class: 'child', open: !state.invoices.length || null },
     h('summary', {}, 'Your details (kept for every invoice)'),
     h('div', { class: 'grid' },
-      set('preparedBy', 'Prepared by (your company)', 'Printed on the checklist.'),
+      set('preparedBy', 'CHA name', 'Printed at the top of the checklist, as on the CHA\'s own checklist.'),
       set('nextJobNo', 'Next job number', 'Each imported invoice takes the next number.'),
-      set('chaLicence', 'CHA licence number (optional)', 'e.g. ABCDE1234FCH001'),
+      set('chaLicence', 'CHA licence number (optional)', 'Printed under the name, e.g. ABCDE1234FCH001'),
       set('defaultEndUse', 'Default end use (optional)', 'Used when nothing is remembered, e.g. GNX200'),
       h('div', { class: 'field wide' }, h('label', { for: 's-defaultMarks' }, 'Default marks & numbers (optional)'),
         h('textarea', { id: 's-defaultMarks', rows: 2, onInput: (e) => { st.defaultMarks = e.target.value; save(); } }, st.defaultMarks || ''))),
@@ -359,7 +359,9 @@ function removeEntry(entry) {
 }
 
 function buildPdf(entry) {
-  return renderChecklistPdf(jsPDF, autoTable, entry.job, { now: new Date() });
+  // The name at the top is whatever is set now, not what was set when the invoice was read.
+  if (!blank(state.settings.preparedBy)) entry.job.settings.cbName = state.settings.preparedBy;
+  return renderChaChecklistPdf(jsPDF, entry.job, { now: new Date() });
 }
 
 async function downloadPdf(entry) {

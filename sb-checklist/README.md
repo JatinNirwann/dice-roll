@@ -5,10 +5,21 @@ can send to the CHA for confirmation.
 
 - **Automatic, rule-based reading:** no AI and no internet. The invoice is read inside your browser
   and nothing is uploaded anywhere.
+- **Same layout as the CHA's checklist:** the PDF follows the checklist a CB's filing software
+  prints (Letter, Times; exporter/consignee/buyer, shipment grid, invoice details, item blocks
+  with drawback rows, supporting documents, Single Window rows, declarations), so it can be laid
+  next to the CHA's checklist and compared line by line. It is marked *Draft for checking*.
 - **Every value is marked:** *invoice* (printed on the invoice), *suggested* (worked out, such as
-  a port code looked up from the port name or the exchange rate from the INR and USD totals) or
-  *missing* (not on an invoice, such as the scheme code or drawback serial). The PDF lists
-  everything suggested or missing in a **"For the CHA to fill or confirm"** table.
+  a port code looked up from the port name or the exchange rate from the INR and USD totals),
+  *remembered* (answered on an earlier job for the same exporter) or *missing* (not on an invoice,
+  such as the drawback serial). A last **notes page** lists what is missing and what was worked
+  out, for the CHA to fill or confirm.
+- **Fewer blanks:** values CHAs fill the same way on almost every export are suggested: nature of
+  cargo from the customs station (sea/ICD C, air P), scheme by HSN chapter (60 drawback and
+  RoSCTL for apparel and made-ups, chapters 61-63; else 19), end use GNX200, RoDTEP claimed (Y),
+  LUT when the invoice shows no IGST, the RoDTEP/RoSCTL marks text, the invoice's eSANCHIT row
+  (document type 331000) and the usual Single Window rows (STO, DOO, EPT NCPTI, GCESS, SQC,
+  RDT). Bank IFSC and forex account are read when the invoice prints them.
 - **Exact sums:** values in INR are worked out to the paisa and compared with the invoice, so
   differences such as a taxable value ₹0.01 away from FOB are flagged.
 
@@ -17,12 +28,13 @@ can send to the CHA for confirmation.
 Open **`dist/sb-checklist.html`** in Chrome, Edge or Firefox. It is a single file that works
 offline. You can double-click it, with nothing to install.
 
-1. Under **Your details**, enter your company name and the next job number. Optionally add the
-   CHA licence number. These are remembered.
+1. Under **Your details**, enter the CHA's name (printed at the top, as on their checklist), the
+   next job number, the CHA licence number and the notified exchange rates. These are kept.
 2. **Drop the invoice PDFs**, or click *Choose invoice PDFs*. Each invoice becomes a job with the
    next job number.
 3. Check the form and correct anything that was misread. Fill in what you know; leave the rest
-   for the CHA.
+   for the CHA. Answers you type for an exporter (AD code, class, scheme, drawback serial and
+   rates, district...) are remembered and filled in on the next invoice from that exporter.
 4. **Download checklist PDF** and send it to the CHA.
 
 What is read from the invoice: exporter (name, address, IEC, GSTIN, AD code), consignee, buyer

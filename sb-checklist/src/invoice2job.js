@@ -4,7 +4,7 @@
 // with neither are missing and are listed on the checklist for the CHA to fill in.
 
 import { emptyJob } from './job.js';
-import { STANDARD_CURRENCIES } from './lookups.js';
+import { STANDARD_CURRENCIES, portName } from './lookups.js';
 import { applyMemory } from './memory.js';
 import { mul, div, cmp, round } from './format.js';
 
@@ -134,15 +134,20 @@ export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId =
   });
 
   job.extra.names = {};
-  // First name wins: when the final destination shares the discharge port's code, the port's
-  // own name ("JEBEL ALI") is kept rather than the city ("DUBAI UAE").
-  for (const port of [loading, s.dischargePort, s.finalDestination]) if (port?.code && port.name && !job.extra.names[port.code]) job.extra.names[port.code] = port.name;
+  // Known codes get the name the customs port list uses ("Jebel Ali"); otherwise the first name
+  // printed wins, so a final destination sharing the discharge port's code keeps the port's
+  // own name rather than the city ("DUBAI UAE").
+  for (const port of [loading, s.dischargePort, s.finalDestination]) {
+    if (port?.code && !job.extra.names[port.code] && (portName(port.code) || port.name)) job.extra.names[port.code] = portName(port.code) || port.name;
+  }
   job.extra.invoice = {
     fileName,
     exporterAddress: caps(e.address),
     consigneeAddress: caps(c.address),
     buyer: data.buyer ? { name: String(data.buyer.name || '').toUpperCase(), address: caps(data.buyer.address) } : null,
     invoiceRate: data.exchangeRate || null,
+    ifsc: e.ifsc || null,
+    forexAccount: e.forexAccount || null,
     packageNumbers: s.packageNumbers || null,
     packageKind: s.packageKind || null,
     termsRaw: iv.termsRaw || null,
@@ -199,5 +204,36 @@ export function prepareImportedJob(job, settings = {}, profiles = {}) {
   (job.records.ITEM || []).forEach((it, n) => {
     if (settings.defaultEndUse && blankV(it.end_use)) { it.end_use = String(settings.defaultEndUse).toUpperCase(); prov[`ITEM.${n}.end_use`] = 'entered'; }
   });
+  suggestDefaults(job);
   return suggestDerived(job);
+}
+
+/** Marks & numbers text CHAs put on RoDTEP / RoSCTL claims. */
+export const REWARD_MARKS = 'WE INTEND TO CLAIM REWARDS UNDER THE REMISSION OF DUTIES AND TAXES ON EXPORTED PRODUCTS(RoDTEP/RoSCTL)SCHEME';
+
+/**
+ * Values CHAs fill the same way on almost every export, offered as suggestions (marked for
+ * confirmation) so the checklist has fewer blanks: nature of cargo from the customs station
+ * (sea/ICD containerised, air packaged), scheme by HSN chapter, end use GNX200, reward claimed,
+ * LUT when the invoice shows no IGST, and the RoDTEP marks text. Never overwrites a value
+ * already present.
+ */
+export function suggestDefaults(job) {
+  const prov = ((job.extra ||= {}).provenance ||= {});
+  const sb = (job.records.SB ||= [{}])[0];
+  const suggest = (rec, field, value, key) => { if (blankV(rec[field]) && !blankV(value)) { rec[field] = value; prov[key] = 'suggested'; } };
+  const site = String(job.settings?.customHouse || sb.port_of_loading || '').toUpperCase();
+  const mode = { 1: 'sea', 4: 'air', 6: 'icd' }[site.slice(-1)];
+  if (mode) suggest(sb, 'nature_of_cargo', mode === 'air' ? 'P' : 'C', 'SB.nature_of_cargo');
+  (job.records.ITEM || []).forEach((it, n) => {
+    // RoSCTL covers apparel and made-ups (chapters 61-63), claimed with drawback as scheme 60;
+    // other goods usually claim drawback (19).
+    const chapter = String(it.ritc_code || '').trim().slice(0, 2);
+    if (/^\d{8}$/.test(String(it.ritc_code || '').trim())) suggest(it, 'scheme_code', ['61', '62', '63'].includes(chapter) ? '60' : '19', `ITEM.${n}.scheme_code`);
+    suggest(it, 'end_use', 'GNX200', `ITEM.${n}.end_use`);
+    suggest(it, 'reward_item', 'Y', `ITEM.${n}.reward_item`);
+    if (blankV(it.igst_amount) && blankV(it.taxable_value)) suggest(it, 'igst_payment_status', 'LUT', `ITEM.${n}.igst_payment_status`);
+  });
+  if ((job.records.ITEM || []).some(it => String(it.reward_item).toUpperCase() === 'Y')) suggest(sb, 'marks_and_numbers', REWARD_MARKS, 'SB.marks_and_numbers');
+  return job;
 }
