@@ -110,3 +110,17 @@ test('unwritable values are reported, not silently dropped', () => {
   assert.equal(problems.length, 1);
   assert.equal(problems[0].field, 'quantity');
 });
+
+test('review fixes: scheme code padded, typed serials respected, long uploader reported', () => {
+  const job = sample();
+  job.records.ITEM[0].scheme_code = '9';
+  job.records.SW_INFO_TYPE = job.records.SW_INFO_TYPE.slice(0, 3);
+  job.records.SW_INFO_TYPE[0].serial_no = '2';
+  job.records.SUPPORTINGDOCS[0].icegate_id = 'X'.repeat(20);
+  const { text, problems } = buildFlatFile(job, { now: NOW });
+  const item = lines(text)[lines(text).indexOf('<TABLE>ITEM') + 1].split(FS);
+  assert.equal(item[8], '09');
+  const sw = lines(text).filter(l => /\x1d(ORC)\x1d/.test(l)).map(l => l.split(FS)[8]);
+  assert.deepEqual(sw.sort(), ['1', '2', '3']);
+  assert.ok(problems.some(p => p.field === 'icegate_id'));
+});

@@ -172,3 +172,28 @@ test('every segment of a fresh SB can be edited somewhere in the app', async () 
   assert.deepEqual(fresh.filter(t => !onScreen.has(t)), []);
   assert.equal(fresh.length, 27);
 });
+
+test('review fixes: add_freight decides deductions; unknown currency and zero rate', () => {
+  const job = sample();
+  Object.assign(job.records.INVOICE[0], { nature_of_contract: 'CIF', add_freight: 'N', freight_currency: 'USD', freight_amount: '400', insurance_currency: 'USD', insurance_amount: '100' });
+  assert.equal(computeJob(job).invoices[0].fobInr, '6229350.00');
+  job.records.INVOICE[0].add_freight = 'B';
+  job.records.INVOICE[0].freight_currency = 'EUR';
+  const c = computeJob(job);
+  assert.equal(c.invoices[0].fobInr, null);
+  assert.ok(c.warnings.some(w => /No exchange rate for EUR/.test(w.message)));
+  const z = sample();
+  z.records.EXCHANGE[0].rate = '0';
+  assert.equal(computeJob(z).invoices[0].valueInr, null);
+});
+
+test('review fixes: percentOf rounds once; benefit without FOB', async () => {
+  const { percentOf, cmp } = await import('../src/format.js');
+  assert.equal(percentOf(2, '100.05', '0.5'), '0.50'); // 0.50025
+  assert.equal(percentOf(2, '6867858.38', '18'), '1236214.51');
+  assert.equal(cmp('abc', 1), null);
+  const job = sample();
+  job.records.EXCHANGE = [];
+  job.extra.items['1/1'] = { rodtepPercent: '1.2', rodtepRate: '5' };
+  assert.equal(computeJob(job).items[0].rodtepInr, null);
+});

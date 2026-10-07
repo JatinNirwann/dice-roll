@@ -207,8 +207,9 @@ export function fillIgstFromFob(job, invoiceSr, itemSr) {
   const row = computeJob(job).items.find(i => i.key === k);
   if (!row?.fobInr) return false;
   row.record.taxable_value = row.fobInr;
-  const rate = job.extra?.items?.[k]?.igstRate;
-  if (!blank(rate)) row.record.igst_amount = percentOf(2, row.fobInr, rate);
+  const rate = String(job.extra?.items?.[k]?.igstRate ?? '').replace('%', '').trim();
+  const amount = rate ? percentOf(2, row.fobInr, rate) : null;
+  if (amount !== null) row.record.igst_amount = amount;
   return true;
 }
 

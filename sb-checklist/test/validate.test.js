@@ -150,3 +150,36 @@ test('ISO 6346 container check digit', () => {
 test('summarize counts by severity', () => {
   assert.deepEqual(summarize([{ severity: 'error' }, { severity: 'warning' }, { severity: 'warning' }, { severity: 'info' }]), { errors: 1, warnings: 2, infos: 1 });
 });
+
+test('review fixes: conditional STUFF/EOU requirements', () => {
+  const job = sample();
+  job.records.STUFF = [{ factory_stuffed: 'N' }];
+  assert.ok(!validate(job).some(i => i.field === 'sample_accompanied' && i.severity === 'error'));
+  job.records.SB[0].seal_type = 'S';
+  job.records.STUFF = [{ factory_stuffed: 'Y', sample_accompanied: 'N' }];
+  job.records.EOU = [{ commissionerate: 'DELHI', division: 'I', range: 'II', seal_no: 'S1', sample_forwarded: 'N' }];
+  job.records.CONTAINER[0].seal_date = '2026-10-05';
+  const eouErrors = validate(job).filter(i => i.table === 'EOU' && i.severity === 'error');
+  assert.deepEqual(eouErrors, []);
+});
+
+test('review fixes: duplicates, scheme code, third party, inverse rules', () => {
+  const job = sample();
+  job.records.EXCHANGE.push({ currency_code: 'USD', rate: '95', is_standard_currency: 'Y' });
+  job.records.SW_INFO_TYPE[1].serial_no = '1';
+  job.records.SW_INFO_TYPE[0].serial_no = '1';
+  job.records.ITEM[0].third_party = 'Y';
+  const issues = validate(job);
+  assert.ok(find(issues, /USD has more than one exchange-rate row/));
+  assert.ok(find(issues, /Serial number 1 is used twice/));
+  assert.ok(find(issues, /Third-party export/));
+  const j2 = sample();
+  j2.records.ITEM[0].igst_payment_status = 'LUT';
+  assert.ok(find(validate(j2), /only given when IGST is paid/));
+  const j3 = sample();
+  j3.records.ITEM[0].scheme_code = '123';
+  assert.ok(find(validate(j3), /Scheme code should be 2 characters/));
+  const j4 = sample();
+  j4.records.INVOICE[0].payment_period_days = '180';
+  assert.ok(find(validate(j4), /180 days/, 'warning'));
+});

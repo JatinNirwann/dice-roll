@@ -25,6 +25,24 @@ const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const recs = (job, tag) => job.records?.[tag] || [];
 const key = (inv, item) => `${Number(inv)}/${Number(item)}`;
 
+/**
+ * Requirement code that applies to a field of a record. Usually the spec's Final column; the
+ * EOU table has separate columns for Seal Type A and S, and STUFF fields are left empty when
+ * the cargo is not factory stuffed or the location is an air cargo station.
+ */
+function requirementOf(table, field, record, job, mode) {
+  if (table.tag === 'EOU') {
+    const seal = String(job.records?.SB?.[0]?.seal_type ?? '').trim().toUpperCase();
+    const m = (seal === 'A' || seal === 'S') && (field.finalNote || '').match(new RegExp(`Seal Type ${seal}: ([A-Z])`));
+    if (m) return m[1];
+  }
+  if (table.tag === 'STUFF') {
+    if (mode === 'air') return 'O';
+    if (field.id === 'sample_accompanied' && String(record.factory_stuffed ?? '').trim().toUpperCase() === 'N') return 'O';
+  }
+  return field.final;
+}
+
 export function validate(job, { today = new Date() } = {}) {
   const issues = [];
   const add = (severity, table, index, field, message) => issues.push({ severity, table, index, field, message });
@@ -38,6 +56,7 @@ export function validate(job, { today = new Date() } = {}) {
   if (blank(s.customHouse)) add('error', 'SETTINGS', null, 'customHouse', 'Enter the customs location code where the SB is filed (e.g. INTKD6, INNSA1).');
   else if (checkPortCode(String(s.customHouse).toUpperCase()) || String(s.customHouse).length !== 6) add('error', 'SETTINGS', null, 'customHouse', 'Customs location code should be 6 characters, e.g. INTKD6.');
   if (!/^\d{1,7}$/.test(String(s.jobNo ?? '').trim())) add('error', 'SETTINGS', null, 'jobNo', 'Job number should be 1 to 7 digits (no commas or year).');
+  else if (String(Number(s.jobNo)).length > 4) add('warning', 'SETTINGS', null, 'jobNo', 'The message format limits the file name (<job number><year>) to 8 characters, so job numbers above 9999 make a longer name. Confirm with the CHA.');
   const jobYmd = toYmd(s.jobDate);
   if (!jobYmd) add('error', 'SETTINGS', null, 'jobDate', 'Enter a valid job date.');
   if (s.mode === 'T') add('info', 'SETTINGS', null, 'mode', 'File is marked as a TEST message (T). Switch to Production (P) before the CB files it.');
@@ -50,12 +69,23 @@ export function validate(job, { today = new Date() } = {}) {
       add('warning', table.tag, null, null, `${table.tag} is only used for amendments/short shipment and will not be written into a fresh Shipping Bill.`);
       continue;
     }
+    const seqField = table.fields.find(f => f.role === 'seq');
+    if (seqField) {
+      const seen = new Set();
+      rows.forEach((r, index) => {
+        if (blank(r[seqField.id])) return;
+        const k = `${Number(r.invoice_sr_no)}/${Number(r.item_sr_no)}/${Number(r[seqField.id])}`;
+        if (seen.has(k)) add('error', table.tag, index, seqField.id, `Serial number ${r[seqField.id]} is used twice for the same item.`);
+        seen.add(k);
+      });
+    }
     rows.forEach((record, index) => {
       for (const field of table.fields) {
         if (AUTO_ROLES.has(field.role)) continue; // filled from the job settings
         const raw = record[field.id];
         // Uploader ID defaults to the filing ID and serial numbers are numbered automatically.
-        const required = (field.final === 'M' || field.final === 'K') && field.role !== 'uploader' && field.role !== 'seq';
+        const final = requirementOf(table, field, record, job, mode);
+        const required = (final === 'M' || final === 'K') && field.role !== 'uploader' && field.role !== 'seq';
         if (blank(raw)) {
           if (required) add('error', table.tag, index, field.id, `${field.name} is mandatory.`);
           continue;
@@ -93,7 +123,10 @@ export function validate(job, { today = new Date() } = {}) {
     }
     const gt = up(sb.gstn_type), gid = up(sb.gstn_id);
     if (gid) {
-      if (gt === 'GSN' || gt === 'GSG' || gt === 'GSD') {
+      if (gt === 'GSG' || gt === 'GSD') {
+        // Government (TAN-based) GSTINs and diplomats' UINs use other patterns; only warn.
+        if (!/^[0-9A-Z]{15}$/.test(gid)) at('gstn_id', 'warning', 'Government GSTIN / UIN is normally 15 letters and digits.');
+      } else if (gt === 'GSN') {
         if ((m = checkGstin(gid))) at('gstn_id', 'error', m);
         else if (gt === 'GSN' && PAN_RE.test(up(sb.iec)) && panOfGstin(gid) !== up(sb.iec)) {
           at('gstn_id', 'error', `The PAN inside the GSTIN (${panOfGstin(gid)}) must match the IEC/PAN (${up(sb.iec)}).`);
@@ -153,6 +186,8 @@ export function validate(job, { today = new Date() } = {}) {
     const hasIns = !blank(inv.insurance_amount) || !blank(inv.insurance_rate);
     if ((terms === 'CIF' || terms === 'CF') && !hasFreight) at2('freight_amount', 'error', `Freight is mandatory for ${terms} invoices.`);
     if ((terms === 'CIF' || terms === 'CI') && !hasIns) at2('insurance_amount', 'error', `Insurance is mandatory for ${terms} invoices.`);
+    if (terms === 'CF' && hasIns) at2('insurance_amount', 'warning', 'Insurance should be left blank for CF invoices.');
+    if (terms === 'CI' && hasFreight) at2('freight_amount', 'warning', 'Freight should be left blank for CI invoices.');
     for (const [amt, cur] of [['freight_amount', 'freight_currency'], ['insurance_amount', 'insurance_currency'], ['commission_amount', 'commission_currency'], ['discount_amount', 'discount_currency'], ['other_deductions_amount', 'other_deductions_currency']]) {
       if (!blank(inv[amt]) && blank(inv[cur])) at2(cur, 'error', 'Give the currency for this amount.');
     }
@@ -163,7 +198,7 @@ export function validate(job, { today = new Date() } = {}) {
     if (!blank(inv.payment_period_days)) {
       const n = Number(inv.payment_period_days);
       if (!Number.isInteger(n) || n < 0) at2('payment_period_days', 'error', 'Payment period should be a whole number of days.');
-      else if (n > 180) at2('payment_period_days', 'warning', 'The spec says the payment period should be less than 180 days.');
+      else if (n >= 180) at2('payment_period_days', 'warning', `Payment period is ${n} days; the message format says it should be less than 180. Confirm with the CHA.`);
     }
     if (!items.some(it => Number(it.invoice_sr_no) === sr)) at2('invoice_no', 'error', 'This invoice has no items.');
   });
@@ -178,8 +213,12 @@ export function validate(job, { today = new Date() } = {}) {
   const exch = recs(job, 'EXCHANGE');
   const exchCurs = new Map(exch.map((e, i) => [up(e.currency_code), i]));
   for (const c of used) if (!exchCurs.has(c)) add('error', 'EXCHANGE', null, null, `Add an exchange-rate row for ${c} (one row per currency used).`);
+  const seenCur = new Set();
   exch.forEach((e, i) => {
     const c = up(e.currency_code);
+    if (c && seenCur.has(c)) add('error', 'EXCHANGE', i, 'currency_code', `${c} has more than one exchange-rate row.`);
+    seenCur.add(c);
+    if (!blank(e.rate) && !(cmp(e.rate, 0) > 0)) add('error', 'EXCHANGE', i, 'rate', 'Exchange rate should be more than zero.');
     if (c && !used.has(c)) add('warning', 'EXCHANGE', i, 'currency_code', `${c} is not used by any invoice.`);
     if (up(e.is_standard_currency) === 'N') {
       for (const f of ['unit_in_rs', 'rate', 'effective_date']) {
@@ -207,8 +246,18 @@ export function validate(job, { today = new Date() } = {}) {
       if (!schemeNeeds(scheme)) at3('scheme_code', 'warning', `Scheme code ${scheme} is not in the spec's scheme checklist; confirm it with the CB.`);
       if (JOB_WORK_NOTIFICATION_SCHEMES.has(scheme) && blank(it.job_work_notification_no)) at3('job_work_notification_no', 'error', `Job work notification number is mandatory for scheme ${scheme}.`);
     }
-    if (!blank(it.quantity) && cmp(it.quantity, 0) <= 0) at3('quantity', 'error', 'Quantity should be more than zero.');
-    if (!blank(it.unit_price) && cmp(it.unit_price, 0) <= 0) at3('unit_price', 'warning', 'Unit price is zero; check the value.');
+    const qc = cmp(it.quantity, 0), pc = cmp(it.unit_price, 0);
+    if (qc !== null && qc <= 0) at3('quantity', 'error', 'Quantity should be more than zero.');
+    if (pc !== null && pc <= 0) at3('unit_price', 'warning', 'Unit price is zero; check the value.');
+    if (!blank(it.scheme_code) && !/^[0-9A-Z]{2}$/.test(up(it.scheme_code)) && !/^\d$/.test(up(it.scheme_code))) at3('scheme_code', 'error', 'Scheme code should be 2 characters, e.g. 00, 19, 99.');
+    if (['LUT', 'NA'].includes(up(it.igst_payment_status)) && (!blank(it.taxable_value) || !blank(it.igst_amount))) {
+      at3('taxable_value', 'warning', `Taxable value and IGST amount are only given when IGST is paid (status P), not ${up(it.igst_payment_status)}.`);
+    }
+    const tpRows = (job.records?.THIRDPARTY || []).filter(t => key(t.invoice_sr_no, t.item_sr_no) === k);
+    if (up(it.third_party) === 'Y' && !tpRows.length && !['LICENCE', 'JOBWORK'].some(t => schemeNeeds(String(it.scheme_code ?? '').trim().padStart(2, '0'))?.[t])) {
+      at3('third_party', 'warning', 'Third-party export: give the manufacturer\'s IEC and GSTIN (third-party manufacturer details).');
+    }
+    if (up(it.third_party) !== 'Y' && tpRows.length) at3('third_party', 'warning', 'Third-party manufacturer details are entered but the item is not marked as a third-party export.');
     if (!blank(it.unit_of_measurement) && !blank(it.unit_of_rate) && up(it.unit_of_measurement) !== up(it.unit_of_rate)) {
       at3('unit_of_rate', 'info', `Quantity is in ${up(it.unit_of_measurement)} but the price is per ${up(it.unit_of_rate)}; the checklist value assumes 1 ${up(it.unit_of_rate)} = 1 ${up(it.unit_of_measurement)}.`);
     }
@@ -221,6 +270,10 @@ export function validate(job, { today = new Date() } = {}) {
   const allNfei = schemes.size === 1 && schemes.has(NFEI_SCHEME);
   if (sbRows.length) {
     if (allNfei && blank(sb.nfei_category)) at('nfei_category', 'error', 'Category of NFEI SB is mandatory when all items are scheme 99.');
+    const fobTotal = allNfei ? computeJob(job).totals.fobInr : null;
+    if (fobTotal && cmp(fobTotal, 25000) > 0 && (blank(sb.rbi_waiver_no) || blank(sb.rbi_waiver_date))) {
+      at('rbi_waiver_no', 'warning', 'RBI waiver number and date are needed on an NFEI Shipping Bill with FOB over Rs 25,000.');
+    }
     // AD code is mandatory except on NFEI Shipping Bills; drop the generic error there.
     if (allNfei) {
       const idx = issues.findIndex(x => x.table === 'SB' && x.field === 'ad_code' && /mandatory/.test(x.message));
@@ -315,8 +368,13 @@ export function validate(job, { today = new Date() } = {}) {
   if (!docs.length) add('warning', 'SUPPORTINGDOCS', null, null, 'No supporting documents. CBs normally list the eSANCHIT IRN of at least the invoice.');
 
   // ---- containers / stuffing ------------------------------------------------------
+  const factoryStuffed = recs(job, 'STUFF').some(r => up(r.factory_stuffed) === 'Y');
+  const seenCont = new Set();
   recs(job, 'CONTAINER').forEach((c, i) => {
     if (mode === 'air') add('error', 'CONTAINER', i, 'container_no', 'Containers are not declared at air cargo locations.');
+    if (!blank(c.container_no) && seenCont.has(up(c.container_no))) add('error', 'CONTAINER', i, 'container_no', `Container ${up(c.container_no)} is listed twice.`);
+    seenCont.add(up(c.container_no));
+    if (factoryStuffed && (blank(c.excise_seal_no) || blank(c.seal_date))) add('warning', 'CONTAINER', i, 'excise_seal_no', 'Factory-stuffed containers need the seal number and seal date.');
     const m = checkContainerNo(up(c.container_no));
     if (!blank(c.container_no) && m) add('warning', 'CONTAINER', i, 'container_no', m);
   });

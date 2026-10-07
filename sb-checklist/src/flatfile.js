@@ -58,8 +58,9 @@ export function fieldValue(table, field, record, job, fmt = formatOf(job)) {
     case 'jobDate': return { text: toYmd(s.jobDate) || '' };
     case 'sbNo': case 'sbDate': case 'amend': return { text: '' };
     case 'uploader': {
-      const v = sanitize(record[field.id]) || sanitize(s.filerId);
-      return { text: v.toUpperCase() };
+      const v = (sanitize(record[field.id]) || sanitize(s.filerId)).toUpperCase();
+      if (field.length && v.length > field.length) return { text: v.slice(0, field.length), error: `longer than ${field.length} characters` };
+      return { text: v };
     }
     default: break;
   }
@@ -74,6 +75,8 @@ export function fieldValue(table, field, record, job, fmt = formatOf(job)) {
     return r.error ? { text: '', error: r.error } : { text: r.text };
   }
   let text = sanitize(raw);
+  // Scheme codes are two characters in the Customs directory: "6" means "06".
+  if (table.tag === 'ITEM' && field.id === 'scheme_code' && /^\d$/.test(text)) text = `0${text}`;
   if (fmt.uppercase && !KEEP_CASE.has(`${table.tag}.${field.id}`)) text = text.toUpperCase();
   if (field.length && text.length > field.length) {
     return { text: text.slice(0, field.length), error: `longer than ${field.length} characters` };
@@ -117,16 +120,26 @@ export function buildFlatFile(job, { now = new Date() } = {}) {
     if (!records.length && !fmt.emitEmptySections) continue;
     const name = fmt.tagNames[table.tag] || table.tag;
     lines.push(fmt.sectionStart.replace('{TAG}', name));
-    // Blank serial numbers (SRNO) run 1, 2, 3 ... within each invoice/item.
+    // Blank serial numbers (SRNO) get the next number not already typed for that invoice/item.
     const seqField = table.fields.find(f => f.role === 'seq');
-    const counters = new Map();
+    const used = new Map();
+    const groupOf = (r) => `${Number(r.invoice_sr_no)}/${Number(r.item_sr_no)}`;
+    if (seqField) {
+      for (const r of records) {
+        if (String(r[seqField.id] ?? '').trim() === '') continue;
+        if (!used.has(groupOf(r))) used.set(groupOf(r), new Set());
+        used.get(groupOf(r)).add(Number(r[seqField.id]));
+      }
+    }
     records.forEach((record, index) => {
       let rec = record;
-      if (seqField) {
-        const group = `${record.invoice_sr_no ?? ''}/${record.item_sr_no ?? ''}`;
-        const n = (counters.get(group) || 0) + 1;
-        counters.set(group, n);
-        if (String(record[seqField.id] ?? '').trim() === '') rec = { ...record, [seqField.id]: n };
+      if (seqField && String(record[seqField.id] ?? '').trim() === '') {
+        if (!used.has(groupOf(record))) used.set(groupOf(record), new Set());
+        const taken = used.get(groupOf(record));
+        let n = 1;
+        while (taken.has(n)) n++;
+        taken.add(n);
+        rec = { ...record, [seqField.id]: n };
       }
       const values = table.fields.map(field => {
         const v = fieldValue(table, field, rec, job, fmt);

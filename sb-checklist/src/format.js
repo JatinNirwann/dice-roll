@@ -125,14 +125,14 @@ export function sub(places, a, b) {
   return add(places, a, db ? scaledToString(-db.int, db.scale) : null);
 }
 
-/** a * pct / 100, rounded half-up to `places`. */
+/** a * pct / 100, rounded half-up to `places` (one rounding, from the exact product). */
 export function percentOf(places, a, pct) {
-  const r = mul(places + 4, a, pct);
-  return r === null ? null : round(mul(places + 4, r, '0.01'), places);
+  return mul(places, a, pct, '0.01');
 }
 
 /** Compare two decimals: -1, 0, 1 (null when either is not a number). */
 export function cmp(a, b) {
+  if (!parseDecimal(a) || !parseDecimal(b)) return null;
   const d = parseDecimal(sub(10, a, b));
   if (!d) return null;
   return d.int === 0n ? 0 : d.int < 0n ? -1 : 1;

@@ -16,9 +16,11 @@ export function ratesOf(job) {
   const rates = { INR: '1' };
   for (const e of job.records?.EXCHANGE || []) {
     const cur = up(e.currency_code);
-    if (!cur || blank(e.rate)) continue;
-    const unit = blank(e.unit_in_rs) || cmp(e.unit_in_rs, 0) === 0 ? '1' : num(e.unit_in_rs);
-    rates[cur] = blank(e.unit_in_rs) ? num(e.rate) : div(8, num(e.rate), unit);
+    // A rate that is missing, not a number or not positive gives no rate (and a warning later).
+    if (!cur || !(cmp(num(e.rate), 0) > 0)) continue;
+    const u = num(e.unit_in_rs);
+    const rate = blank(u) || cmp(u, 0) === 0 ? num(e.rate) : div(8, num(e.rate), u);
+    if (rate) rates[cur] = rate;
   }
   return rates;
 }
@@ -28,6 +30,8 @@ const toInr = (amount, cur, rates) => (blank(amount) || !rates[up(cur)] ? null :
 
 /** Lower of a percentage of FOB and a per-unit cap, as drawback and RoDTEP schedules work. */
 function benefit(fobInr, qty, percent, perUnit) {
+  // With a percentage rate the cap alone is not the benefit; without FOB it is unknown.
+  if (!blank(percent) && !fobInr) return null;
   const byPct = !blank(percent) && fobInr ? percentOf(2, fobInr, num(percent)) : null;
   const byQty = !blank(perUnit) && !blank(qty) ? mul(2, num(qty), num(perUnit)) : null;
   if (byPct && byQty) return cmp(byPct, byQty) <= 0 ? byPct : byQty;
@@ -61,22 +65,35 @@ export function computeJob(job) {
     inv.valueInr = inv.valueFc && inv.rate ? mul(2, inv.valueFc, inv.rate) : null;
     if (cur && !inv.rate) warnings.push({ table: 'EXCHANGE', index: null, field: null, message: `No exchange rate entered for ${cur}; INR values on the checklist are left blank.` });
 
-    // Deductions from invoice value to reach FOB, all in INR.
+    // Deductions from invoice value to reach FOB, all in INR. "Add freight" (whether the unit
+    // price includes freight/insurance) decides when it is given; else the contract terms do.
     const af = up(r.add_freight);
-    const freightIncluded = af === 'B' || af === 'F' || ['CIF', 'CF'].includes(up(r.nature_of_contract));
-    const insuranceIncluded = af === 'B' || af === 'I' || ['CIF', 'CI'].includes(up(r.nature_of_contract));
-    const pctOrAmt = (rateF, amtF, curF) => (!blank(r[amtF]) ? toInr(r[amtF], r[curF] || cur, rates)
-      : !blank(r[rateF]) && inv.valueInr ? percentOf(2, inv.valueInr, num(r[rateF])) : null);
-    inv.freightInr = freightIncluded && !blank(r.freight_amount) ? toInr(r.freight_amount, r.freight_currency || cur, rates) : null;
-    inv.insuranceInr = insuranceIncluded ? pctOrAmt('insurance_rate', 'insurance_amount', 'insurance_currency') : null;
-    inv.commissionInr = pctOrAmt('commission_rate', 'commission_amount', 'commission_currency');
-    inv.discountInr = pctOrAmt('discount_rate', 'discount_amount', 'discount_currency');
-    inv.otherInr = pctOrAmt('other_deductions_rate', 'other_deductions_amount', 'other_deductions_currency');
+    const nc = up(r.nature_of_contract);
+    const freightIncluded = af ? af === 'B' || af === 'F' : ['CIF', 'CF'].includes(nc);
+    const insuranceIncluded = af ? af === 'B' || af === 'I' : ['CIF', 'CI'].includes(nc);
+    let unknown = false; // an amount was entered that cannot be converted to INR
+    const amountInr = (amtF, curF) => {
+      const v = toInr(r[amtF], r[curF] || cur, rates);
+      if (v === null) {
+        unknown = true;
+        warnings.push({ table: 'INVOICE', index: invoices.indexOf(inv), field: curF, message: `No exchange rate for ${up(r[curF] || cur) || 'this currency'}; FOB cannot be worked out.` });
+      }
+      return v;
+    };
+    const pctOrAmt = (rateF, amtF, curF, base) => (!blank(r[amtF]) ? amountInr(amtF, curF)
+      : !blank(r[rateF]) && base ? percentOf(2, base, num(r[rateF])) : null);
+    inv.freightInr = freightIncluded && !blank(r.freight_amount) ? amountInr('freight_amount', 'freight_currency') : null;
+    inv.insuranceInr = insuranceIncluded ? pctOrAmt('insurance_rate', 'insurance_amount', 'insurance_currency', inv.valueInr) : null;
+    inv.commissionInr = pctOrAmt('commission_rate', 'commission_amount', 'commission_currency', inv.valueInr);
+    // "Discount on FOB (in %)": the percentage applies to the value net of freight and insurance.
+    const fobBase = inv.valueInr ? sub(2, inv.valueInr, add(2, inv.freightInr, inv.insuranceInr)) : null;
+    inv.discountInr = pctOrAmt('discount_rate', 'discount_amount', 'discount_currency', fobBase);
+    inv.otherInr = pctOrAmt('other_deductions_rate', 'other_deductions_amount', 'other_deductions_currency', inv.valueInr);
     const deductions = [inv.freightInr, inv.insuranceInr, inv.commissionInr, inv.discountInr, inv.otherInr].filter(Boolean);
-    inv.fobExact = deductions.every(d => cmp(d, 0) === 0);
-    inv.fobInr = inv.valueInr ? sub(2, inv.valueInr, add(2, ...deductions)) : null;
+    inv.fobExact = !unknown && deductions.every(d => cmp(d, 0) === 0);
+    inv.fobInr = inv.valueInr && !unknown ? sub(2, inv.valueInr, add(2, ...deductions)) : null;
     inv.fobFc = inv.fobInr && inv.rate ? div(2, inv.fobInr, inv.rate) : null;
-    if (inv.fobExact && inv.valueFc) inv.fobFc = inv.valueFc;
+    if (inv.fobExact && inv.valueFc && inv.rate) inv.fobFc = inv.valueFc;
 
     // Spread FOB over items by value; with no deductions each item is converted on its own,
     // which is how a commercial invoice states INR line values.

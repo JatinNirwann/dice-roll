@@ -56,7 +56,7 @@
         "buyer_address2": "DUBAI UAE",
         "add_freight": "N",
         "nature_of_payment": "DA",
-        "payment_period_days": "180"
+        "payment_period_days": "120"
       }
     ],
     "EXCHANGE": [
