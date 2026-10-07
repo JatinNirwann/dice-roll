@@ -11,9 +11,9 @@ import { invoiceToJob, prepareImportedJob, suggestDerived } from '../src/invoice
 import { learn, applyMemory, forget } from '../src/memory.js';
 import { checklistModel } from '../src/checklist-pdf.js';
 import { renderChaChecklistPdf } from '../src/checklist-cha.js';
+import { OPTIONS, DISTRICTS, meaningOf } from '../src/choices.js';
 import { computeJob } from '../src/compute.js';
 import { normalizeJob } from '../src/job.js';
-import { tableByTag } from '../src/flatfile.js';
 import { inr } from '../src/format.js';
 import { h, saveFile, debounce, toast, store, hosted } from './dom.js';
 
@@ -23,7 +23,6 @@ globalThis.pdfjsWorker = pdfWorker;
 const KEY = 'sb-checklist:invoices:v1';
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const up = (v) => String(v ?? '').trim().toUpperCase();
-const allowed = (tag, id) => tableByTag[tag].fields.find(f => f.id === id)?.allowed || [];
 
 let state = load();
 let busy = false;
@@ -121,6 +120,20 @@ function input(job, rec, field, key, opts = {}) {
     changed();
   };
   let el;
+  const suggest = typeof opts.suggest === 'function' ? opts.suggest(job) : opts.suggest;
+  if (suggest?.length) {
+    // free text with the usual codes offered; the meaning of the code typed shows below
+    const listId = `${id}-list`;
+    const meaningEl = h('div', { class: 'hint' });
+    const showMeaning = () => { meaningEl.textContent = meaningOf(suggest, rec[field]) || (opts.hint || ''); };
+    el = h('input', { id, type: 'text', value, list: listId, class: 'code', autocomplete: 'off', spellcheck: 'false',
+      onInput: (e) => { onChange(e); showMeaning(); } });
+    showMeaning();
+    refresh();
+    refreshers.set(key, () => { el.value = rec[field] ?? ''; refresh(); showMeaning(); });
+    return h('div', { class: `field${opts.wide ? ' wide' : ''}` }, h('label', { for: id }, opts.label, holder), el,
+      h('datalist', { id: listId }, suggest.map(o => h('option', { value: o.code }, `${o.code} · ${o.meaning}`))), meaningEl);
+  }
   if (opts.options) {
     el = h('select', { id, onChange }, h('option', { value: '' }, ''), opts.options.map(a => h('option', { value: a.code }, a.meaning ? `${a.code} · ${a.meaning}` : a.code)));
     if (value && !opts.options.some(a => a.code === value)) el.append(h('option', { value }, value));
@@ -134,43 +147,47 @@ function input(job, rec, field, key, opts = {}) {
 }
 
 const f = (path, label, opts = {}) => ({ path, label, ...opts });
+// Labels as the CB's checklist prints them; coded fields offer their options with meanings.
 const GROUPS = [
   { title: 'Job', fields: [
-    f('settings.jobNo', 'Job number', { num: true }), f('settings.jobDate', 'Job date', { type: 'date' }),
-    f('settings.customHouse', 'Customs station code', { code: true, hint: 'e.g. INTKD6, INNSA1, INDEL4' }), f('SB.cha_license_no', 'CHA licence number', { code: true }),
+    f('settings.jobNo', 'Job No', { num: true }), f('settings.jobDate', 'Job date', { type: 'date', hint: 'The year is printed after the job number' }),
+    f('SB.cha_license_no', 'CHA licence number', { code: true, hint: 'Printed under the CHA name at the top' }),
   ] },
-  { title: 'Exporter', fields: [
-    f('SB.exporter_name', 'Exporter name', { wide: true }), f('SB.iec', 'IEC', { code: true }), f('SB.gstn_id', 'GSTIN', { code: true }),
-    f('SB.ad_code', 'AD code', { code: true }), f('SB.exporter_class', 'Exporter class', { options: allowed('SB', 'exporter_class') }),
-    f('SB.exporter_type', 'Exporter type', { options: allowed('SB', 'exporter_type') }), f('SB.state_of_origin', 'State of origin (code)', { code: true, hint: 'GST state code, e.g. 07 Delhi' }),
-    f('extra.districtOfOrigin', 'District of origin (code)', { code: true, hint: 'District code where the goods are made' }),
+  { title: 'Exporter details', fields: [
+    f('SB.exporter_name', 'Exporter name', { wide: true }), f('SB.iec', 'IEC', { code: true }), f('SB.branch_sr_no', 'Branch Code', { num: true, hint: '0 for the main office' }),
+    f('SB.gstn_id', 'GSTIN', { code: true }), f('SB.gstn_type', 'GSN (GSTIN type)', { options: OPTIONS.gstnType }),
+    f('SB.ad_code', 'AD Code', { code: true, hint: 'Bank branch code (7 digits) registered at this port' }),
+    f('SB.exporter_class', 'Merchant/Manufacturer R/F', { options: OPTIONS.exporterClass }),
+    f('SB.state_of_origin', 'State (code)', { code: true, hint: 'GST state code, e.g. 07 Delhi' }),
+    f('extra.districtOfOrigin', 'DOO (district of origin)', { code: true, suggest: (job) => DISTRICTS[String(job.records.SB?.[0]?.state_of_origin || '').trim().padStart(2, '0')], hint: 'District code where the goods are made (Single Window)' }),
   ] },
   { title: 'Consignee and buyer', fields: [
-    f('SB.consignee_name', 'Consignee name', { wide: true }), f('SB.consignee_country', 'Consignee country', { code: true }),
+    f('SB.consignee_name', 'Consignee name', { wide: true }),
     f('INVOICE.buyer_name', 'Buyer name', { wide: true, hint: 'The Shipping Bill holds 35 characters; the checklist prints the full name.' }),
   ] },
   { title: 'Shipment', fields: [
-    f('SB.port_of_loading', 'Port of loading', { code: true, port: true }), f('SB.port_of_discharge', 'Port of discharge', { code: true, port: true }),
-    f('SB.country_of_discharge', 'Country of discharge', { code: true }), f('SB.port_of_final_destination', 'Final destination port', { code: true, port: true }),
-    f('SB.country_of_final_destination', 'Country of final destination', { code: true }), f('SB.nature_of_cargo', 'Nature of cargo', { options: allowed('SB', 'nature_of_cargo') }),
-    f('SB.total_packages', 'Total packages', { num: true }), f('SB.gross_weight', 'Gross weight (kg)', { num: true }), f('SB.net_weight', 'Net weight (kg)', { num: true }),
-    f('SB.marks_and_numbers', 'Marks & numbers', { wide: true }),
+    f('SB.port_of_loading', 'Port of Loading', { code: true, port: true, onChange: 'loading' }), f('SB.port_of_discharge', 'Port of Discharge', { code: true, port: true }),
+    f('SB.country_of_discharge', 'Country of Disch.', { code: true }), f('SB.port_of_final_destination', 'Port of Dest.', { code: true, port: true }),
+    f('SB.country_of_final_destination', 'Country of Dest.', { code: true }), f('SB.nature_of_cargo', 'Nature of Cargo', { options: OPTIONS.natureOfCargo }),
+    f('SB.total_packages', 'Total Pkgs.', { num: true }), f('SB.gross_weight', 'Gross Wt. (kg)', { num: true }), f('SB.net_weight', 'Net Wt. (kg)', { num: true }),
+    f('SB.marks_and_numbers', 'Marks & Nos', { wide: true }),
   ] },
-  { title: 'Invoice', fields: [
-    f('INVOICE.invoice_no', 'Invoice number', { code: true }), f('INVOICE.invoice_date', 'Invoice date', { type: 'date' }),
-    f('INVOICE.invoice_currency', 'Currency', { code: true, onChange: 'currency' }), f('INVOICE.nature_of_contract', 'Terms', { options: allowed('INVOICE', 'nature_of_contract') }),
-    f('INVOICE.add_freight', 'Unit price includes', { options: allowed('INVOICE', 'add_freight') }), f('INVOICE.nature_of_payment', 'Payment', { options: allowed('INVOICE', 'nature_of_payment') }),
-    f('INVOICE.payment_period_days', 'Payment period (days)', { num: true }), f('EXCHANGE.rate', 'Exchange rate (INR)', { num: true, derives: true, hint: 'Notified rate for 1 unit of the invoice currency' }),
+  { title: 'Invoice details', fields: [
+    f('INVOICE.invoice_no', 'Inv. No.', { code: true }), f('INVOICE.invoice_date', 'Inv Date', { type: 'date' }),
+    f('INVOICE.invoice_currency', 'Inv Curr', { code: true, onChange: 'currency' }), f('INVOICE.nature_of_contract', 'Nature of Contract', { options: OPTIONS.natureOfContract }),
+    f('INVOICE.add_freight', 'Add Freight', { options: OPTIONS.addFreight }), f('INVOICE.nature_of_payment', 'Nature Of (payment)', { options: OPTIONS.natureOfPayment }),
+    f('INVOICE.payment_period_days', 'Payment Prd (days)', { num: true }), f('EXCHANGE.rate', 'Exchange Rate (INR)', { num: true, derives: true, hint: 'Notified rate for 1 unit of the invoice currency' }),
   ] },
 ];
 
 const ITEM_FIELDS = [
   { id: 'description_1', label: 'Description', wide: true }, { id: 'ritc_code', label: 'RITC (8 digits)', code: true },
-  { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit (UQC)', code: true, sync: 'unit_of_rate' },
-  { id: 'unit_price', label: 'Unit price', num: true, derives: true }, { id: 'scheme_code', label: 'Scheme code', code: true, hint: '19 drawback, 00 free' },
-  { id: 'end_use', label: 'End use', code: true }, { id: 'pmv', label: 'Present market value (INR)', num: true },
-  { id: 'reward_item', label: 'RoDTEP claim', options: allowed('ITEM', 'reward_item') }, { id: 'igst_payment_status', label: 'IGST status', options: allowed('ITEM', 'igst_payment_status') },
-  { id: 'taxable_value', label: 'Taxable value (INR)', num: true }, { id: 'igst_amount', label: 'IGST amount (INR)', num: true },
+  { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit', code: true, sync: 'unit_of_rate', hint: 'PCS, PRS, KGS...' },
+  { id: 'unit_price', label: 'Unit Price', num: true, derives: true }, { id: 'scheme_code', label: 'Scheme', code: true, suggest: OPTIONS.scheme },
+  { id: 'end_use', label: 'End use', code: true, suggest: OPTIONS.endUse }, { id: 'pmv', label: 'PMV(INR)', num: true },
+  { id: 'reward_item', label: 'REWARD ITEM', options: OPTIONS.rewardItem }, { id: 'igst_payment_status', label: 'IGST Payment', options: OPTIONS.igstPayment, rerender: true },
+  // under LUT the checklist prints 0.00 for both, so they are not asked for
+  { id: 'taxable_value', label: 'Taxable Value (INR)', num: true, igstOnly: true }, { id: 'igst_amount', label: 'IGST Amount (INR)', num: true, igstOnly: true },
 ];
 
 function itemCard(job, it, n) {
@@ -182,6 +199,7 @@ function itemCard(job, it, n) {
     if (!dbk && v) { dbk = { invoice_sr_no: it.invoice_sr_no, item_sr_no: it.item_sr_no, dbk_quantity: it.quantity || '' }; dbkRows.push(dbk); }
     if (dbk) dbk.dbk_serial_no = v;
   } };
+  const lut = up(it.igst_payment_status) === 'LUT';
   const xInput = (key, label, hint) => input(job, extra, key, `extra.items.${k}.${key}`, { label, num: true, hint });
   const calc = h('div', { class: 'calc' });
   liveCalcs.push(() => {
@@ -192,10 +210,11 @@ function itemCard(job, it, n) {
   return h('div', { class: 'record' },
     h('div', { class: 'record-head' }, h('h3', {}, `Item ${it.item_sr_no}`)), calc,
     h('div', { class: 'grid' },
-      ITEM_FIELDS.map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, { ...d, onChange: d.sync ? (v) => { it[d.sync] = v; } : null })),
-      input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'Drawback serial no.', code: true, hint: 'e.g. 640402B' }),
-      xInput('dbkRate', 'Drawback rate (INR per unit)'), xInput('dbkPercent', 'Drawback rate (% of FOB)'),
-      xInput('rodtepPercent', 'RoDTEP / RoSCTL rate (% of FOB)'), xInput('igstRate', 'IGST rate %')));
+      ITEM_FIELDS.filter(d => !(d.igstOnly && lut)).map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, { ...d, onChange: d.sync ? (v) => { it[d.sync] = v; } : d.rerender ? () => queueMicrotask(render) : null })),
+      input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'DrawBack serial no.', code: true, hint: 'e.g. 640402B' }),
+      xInput('dbkPercent', 'DrawBack rate (% of FOB)'), xInput('dbkRate', 'DrawBack cap (INR per unit)'),
+      xInput('rodtepPercent', 'ROSCTL rate (% of FOB)', 'RoSCTL for scheme 60, else RoDTEP'), xInput('rodtepRate', 'ROSCTL cap (INR per unit)'),
+      lut ? null : xInput('igstRate', 'IGST rate %')));
 }
 
 // ---------------------------------------------------------------------------------
@@ -274,6 +293,8 @@ function reviewPanel(entry) {
       const rec = getRec(job, t);
       const opts = { ...d };
       if (d.onChange === 'currency') opts.onChange = (v) => { getRec(job, 'EXCHANGE').currency_code = up(v); };
+      // for an Indian port the port of loading is also the customs station the job is filed at
+      else if (d.onChange === 'loading') opts.onChange = (v) => { if (/^IN[A-Z0-9]{4}$/.test(up(v))) { job.settings.customHouse = up(v); (job.extra.provenance ||= {})['settings.customHouse'] = 'entered'; } };
       else delete opts.onChange;
       const el = input(job, rec, field, provKey(d.path), opts);
       if (!d.port) return [el];

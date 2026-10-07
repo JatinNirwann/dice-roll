@@ -69,9 +69,9 @@ test('checklist model: values in the CHA checklist formats', async () => {
   assert.deepEqual([one.quantity, one.unit, one.price, one.per, one.fobInr, one.amount, one.pmv, one.rosl], ['1200.0000', 'PCS', '6.50000', '1', '741780.00', '7800.00', '618.15', '62040301']);
   assert.deepEqual([one.endUse, one.igstStatus, one.igstAmount, one.taxable], ['GNX200', 'LUT', '0.00', '0.00']);
   assert.deepEqual(one.drawback, { serial: '62040301B', rate: '3', quantity: '1200.0000', amount: '22253.40' });
-  // the invoice's own eSANCHIT row, IRN still to come
-  assert.deepEqual(m.supporting, [{ jobNo: '1,325', invNo: 'SAH-007/2026-27', irn: '', dtCode: '331000', dipName: 'SAMPLE APPAREL HOUSE', date: '29-Sep-2026', dbpName: 'EXAMPLE GENERAL TRADING FZE', suggested: true }]);
-  assert.ok(m.toFill.some(r => r.label === 'eSANCHIT IRN of the invoice'));
+  // no supporting document until one is uploaded: the IRN is asked for instead
+  assert.deepEqual(m.supporting, []);
+  assert.ok(m.fields.some(r => r.label === 'IRN No' && r.status === 'fill'));
 });
 
 test('Single Window rows: the usual rows per item, RoDTEP only outside scheme 60', async () => {
@@ -105,16 +105,16 @@ test('per-unit drawback rate prints with its unit, IGST paid shows the amounts',
   assert.deepEqual([m.invoice.dbk, m.invoice.rosctl, m.igstTotal, m.taxableTotal], ['345120.00', '74752.20', '1,121,283.00', '6,229,350.00']);
 });
 
-test('checklist PDF: Letter pages with the CHA sections and a notes page', async () => {
+test('checklist PDF: Letter pages with the CHA sections and a to-fill page', async () => {
   const doc = renderChaChecklistPdf(jsPDF, await finishedRefJob(), { now: NOW });
   const back = await readPdf(pdfjs, new Uint8Array(doc.output('arraybuffer')));
-  assert.equal(back.numPages, 3);
+  assert.ok(back.numPages >= 3); // two checklist pages, then the to-fill page(s)
   const page = await back.doc.getPage(1);
   assert.deepEqual(page.view.map(Math.round), [0, 0, 612, 792]);
-  for (const s of ['CHECK LIST FOR SHIPPING BILL', 'DEMO CUSTOMS BROKERS', '(ABCDE1234FCH001)', 'Page 1 of 3', '1,325/2026',
+  for (const s of ['CHECK LIST FOR SHIPPING BILL', 'DEMO CUSTOMS BROKERS', '(ABCDE1234FCH001)', 'Page 1 of ', '1,325/2026',
     'EXPORTER DETAILS', 'CONSIGNEE DETAILS', 'BUYER DETAILS', 'Port of Loading', 'TUGHLAKABAD', 'Jebel Ali', 'AEJEA',
     'INVOICE DETAILS', 'SAH-007/2026-27', '1445520.00', 'DBK AND ROSCTL', 'Supporting Document', "License Detail's",
-    'Single Window Details', 'NCPTI', 'NOTES FOR CHECKING THIS DRAFT', 'eSANCHIT IRN of the invoice', 'DRAFT FOR CHECKING']) {
+    'Single Window Details', 'NCPTI', 'TO FILL OR CONFIRM ON THIS CHECKLIST', 'IRN No', 'DRAFT FOR CHECKING']) {
     assert.ok(back.text.includes(s), `missing ${s}`);
   }
 });
@@ -130,4 +130,32 @@ test('bank details printed on the invoice fill IFSC and forex account', async ()
   assert.deepEqual([x.exporter.ifsc, x.exporter.forexAccount], ['ABCD0123456', '123456789012']);
   const m = chaChecklistModel(invoiceToJob(x, { jobNo: '1' }), { now: NOW });
   assert.deepEqual([m.shipment.ifsc, m.shipment.forexAccount], ['ABCD0123456', '123456789012']);
+});
+
+test('to-fill page: only checklist fields, coded ones with their options and meanings', async () => {
+  const { checklistFields, OPTIONS, meaningOf } = await import('../src/choices.js');
+  const job = invoiceToJob(await read(refInvoice()), { jobNo: '9' });
+  prepareImportedJob(job, {}, {});
+  const rows = checklistFields(job);
+  const by = (label) => rows.find(r => r.label === label);
+  // labels are the checklist's own, nothing the checklist does not print
+  const CHECKLIST_LABELS = /^(Branch Code|GSN \(GSTIN type\)|Marks & Nos|Port of Loading|State|Country of Dest\.|Port of Dest\.|Country of Disch\.|Port of Discharge|AD Code|Merchant\/Manufacturer R\/F|Total Pkgs\.|Net Wt\.|Gross Wt\.|Nature of Cargo|Inv\. No\.|Inv Date|Nature of Contract|Inv Curr|Add Freight|Nature Of \(payment\)|Payment Prd|Exchange Rate|IRN No|DOO \(district of origin\)|EPT|(All items|Items? [\d, ]+): (RITC|Quantity|Unit|Unit Price|Scheme|REWARD ITEM|PMV\(INR\)|End use|IGST Payment|DrawBack \(serial no\.\)|DrawBack \(rate\)|ROSCTL \(rate\)))$/;
+  for (const r of rows) assert.match(r.label, CHECKLIST_LABELS);
+  assert.deepEqual([by('AD Code').status, by('Merchant/Manufacturer R/F').status, by('Exchange Rate').status], ['fill', 'fill', 'fill']);
+  assert.deepEqual(by('Merchant/Manufacturer R/F').options.map(o => o.code), ['R', 'F']);
+  assert.deepEqual([by('Nature of Cargo').status, by('Nature of Cargo').value], ['confirm', 'C']);
+  assert.equal(by('Nature of Cargo').options, OPTIONS.natureOfCargo);
+  assert.deepEqual([by('All items: Scheme').value, by('All items: IGST Payment').value], ['60', 'LUT']);
+  assert.ok(by('All items: ROSCTL (rate)')); // RoSCTL rate needed for scheme 60
+  assert.equal(by('IRN No').status, 'fill');
+  assert.equal(by('EPT').value, 'NCPTI');
+  assert.equal(meaningOf(OPTIONS.natureOfPayment, 'da'), OPTIONS.natureOfPayment.find(o => o.code === 'DA').meaning);
+});
+
+test('to-fill page lists each option of a coded field with its meaning', async () => {
+  const doc = renderChaChecklistPdf(jsPDF, await finishedRefJob(), { now: NOW });
+  const back = await readPdf(pdfjs, new Uint8Array(doc.output('arraybuffer')));
+  for (const s of ['TO FILL OR CONFIRM ON THIS CHECKLIST', 'Nature of Cargo', 'Containerised: goes in a container', 'Packaged, not in a container', 'IRN No']) {
+    assert.ok(back.text.includes(s), `missing ${s}`);
+  }
 });

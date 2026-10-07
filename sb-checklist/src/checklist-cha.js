@@ -10,6 +10,7 @@ import { computeJob } from './compute.js';
 import { sanitize, toYmd, round, fc, add } from './format.js';
 import { COUNTRIES, GST_STATES, portName } from './lookups.js';
 import { checklistModel } from './checklist-pdf.js';
+import { GLOSSARY } from './choices.js';
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const up = (v) => String(v ?? '').trim().toUpperCase();
@@ -135,7 +136,7 @@ export function chaChecklistModel(job, { now = new Date() } = {}) {
 
   const docs = (job.records.SUPPORTINGDOCS || []).filter(d => !blank(d.image_reference_number) || !blank(d.document_type_code) || !blank(d.document_reference_no));
   const invoiceNoOf = (sr) => (job.records.INVOICE || []).find(i => Number(i.invoice_sr_no) === Number(sr))?.invoice_no || '';
-  const supporting = docs.length ? docs.map(d => ({
+  const supporting = docs.map(d => ({
     jobNo: jobLabel,
     invNo: invoiceNoOf(d.invoice_sr_no) || d.document_reference_no || '',
     irn: d.image_reference_number || '',
@@ -143,12 +144,7 @@ export function chaChecklistModel(job, { now = new Date() } = {}) {
     dipName: d.document_issue_party_name || '',
     date: docDate(d.document_issue_date),
     dbpName: d.document_beneficiary_party_name || '',
-  })) : [{
-    // The invoice itself is always uploaded on eSANCHIT (document type 331000); its IRN is
-    // known only once the CHA or exporter uploads it.
-    jobNo: jobLabel, invNo: inv.invoice_no || '', irn: '', dtCode: '331000',
-    dipName: sb.exporter_name || '', date: docDate(inv.invoice_date), dbpName: sb.consignee_name || '', suggested: true,
-  }];
+  }));
 
   const sw = singleWindowRows(job);
   const igstTotal = add(2, '0', ...items.map(i => i.igstAmount || '0'));
@@ -214,9 +210,9 @@ export function chaChecklistModel(job, { now = new Date() } = {}) {
     },
     igstTotal: fc(igstTotal),
     taxableTotal: fc(taxableTotal),
-    toFill: notes.toConfirm.filter(r => r.status === 'fill'),
-    toConfirm: notes.toConfirm.filter(r => r.status === 'confirm'),
+    fields: notes.toConfirm,
     checks: notes.checks,
+    glossary: GLOSSARY,
   };
 }
 
@@ -410,7 +406,8 @@ export function renderChaChecklistPdf(jsPDF, job, { now = new Date() } = {}) {
     [['JobNo', 30.1], ['InvNo', 57.7], ['IRN No', 123.7], ['DTCode', 217.4], ['DIPName', 268.8], ['Date', 384], ['DBPName', 441.3]]
       .forEach(([l, x]) => text(l, x, t + 45, 8.8, { bold: true, underline: true }));
   });
-  for (const d of m.supporting) {
+  // an empty row, as the CB's checklist prints, when no document is attached yet
+  for (const d of m.supporting.length ? m.supporting : [{}]) {
     block(0, 12, (t) => {
       const b = t + 12;
       text(d.jobNo, 23, b, 9); text(d.invNo, 57.7, b, 9, { max: 68 }); text(d.irn, 129.7, b, 9);
@@ -456,7 +453,7 @@ export function renderChaChecklistPdf(jsPDF, job, { now = new Date() } = {}) {
   });
 
   // ---- notes for whoever checks the draft (not part of the CHA's checklist) -------------
-  drawNotes(doc, m, { text, wrap, rule, font });
+  drawNotes(doc, m, { text, wrap, rule, width });
 
   // ---- page header on every page --------------------------------------------------------
   const pages = doc.internal.getNumberOfPages();
@@ -477,39 +474,92 @@ export function renderChaChecklistPdf(jsPDF, job, { now = new Date() } = {}) {
   return doc;
 }
 
-/** Last page(s): what the CHA still has to fill in and what to confirm. */
-function drawNotes(doc, m, { text, wrap, rule }) {
-  const sections = [
-    ['Not on the invoice - to be filled in by the CHA', m.toFill.map(r => ({ head: r.label, body: r.note }))],
-    ['Worked out from the invoice (not printed on it) - please confirm', m.toConfirm.map(r => ({ head: r.label, body: r.value + (r.note ? `   (${r.note})` : '') }))],
-    ['Checks', m.checks.map(c => ({ head: c.severity === 'error' ? 'Error' : 'Check', body: c.message }))],
-  ].filter(([, rows]) => rows.length);
-  const extra = [];
-  if (m.supporting.some(d => d.suggested)) extra.push({ head: 'Supporting document', body: 'Invoice row shown with document type 331000; the IRN comes from eSANCHIT once the invoice is uploaded.' });
-  if (m.singleWindow.generated) extra.push({ head: 'Single Window rows', body: 'Filled the usual way: STO state code, DOO district code, EPT NCPTI, GCESS 0.00 INR, SQC quantity (PCS as NOS), RDT RODTEPY when RoDTEP is claimed.' });
-  if (extra.length) sections.push(['How some rows were filled', extra]);
-  if (!sections.length) return;
-
-  doc.addPage('letter', 'portrait');
-  let y = 76;
-  text('NOTES FOR CHECKING THIS DRAFT', 12, y, 10, { bold: true, underline: 0.95 });
-  y += 14;
-  wrap('These notes are not part of the Shipping Bill checklist. Compare the pages before this one with the CHA\'s checklist; the values listed here are the ones to look at first.', 570, 9)
-    .forEach(l => { text(l, 12, y, 9); y += 11; });
-  for (const [title, rows] of sections) {
-    if (y > LIMIT - 40) { doc.addPage('letter', 'portrait'); y = 76; }
-    y += 10;
+/**
+ * Last page(s): the checklist fields still blank or only suggested, each coded field with its
+ * options and what they mean (the box of the option on the draft is ticked), the checks, and
+ * what the codes printed on the checklist mean.
+ */
+function drawNotes(doc, m, { text, wrap, rule, width }) {
+  if (!m.fields.length && !m.checks.length && !m.glossary.length) return;
+  const TOP_NOTES = 76;
+  let y = TOP_NOTES;
+  const newPage = () => { doc.addPage('letter', 'portrait'); y = TOP_NOTES; };
+  const need = (h) => { if (y + h > LIMIT) newPage(); };
+  const box = (x, yb, ticked) => {
+    doc.setLineWidth(0.6);
+    doc.rect(x, yb - 6.2, 6.5, 6.5);
+    if (ticked) { doc.line(x + 1.2, yb - 5, x + 5.3, yb - 0.9); doc.line(x + 5.3, yb - 5, x + 1.2, yb - 0.9); }
+  };
+  const heading = (title) => {
+    need(40);
+    y += 8;
     text(title, 12, y, 9.8, { bold: true });
     rule(12, 588, y + 3, 0.5);
-    y += 14;
-    for (const r of rows) {
-      const head = wrap(r.head, 170, 9, true);
-      const body = wrap(r.body || '', 390, 9);
-      const h = Math.max(head.length, body.length, 1) * 11;
-      if (y + h > LIMIT) { doc.addPage('letter', 'portrait'); y = 76; }
-      head.forEach((l, i) => text(l, 12, y + i * 11, 9, { bold: true }));
-      body.forEach((l, i) => text(l, 192, y + i * 11, 9));
-      y += h + 3;
+    y += 15;
+  };
+
+  doc.addPage('letter', 'portrait');
+  text('TO FILL OR CONFIRM ON THIS CHECKLIST', 12, y, 10, { bold: true, underline: 0.95 });
+  y += 14;
+  wrap('Only fields printed on the checklist. "Fill" = not on the invoice; "Confirm" = worked out from the invoice. For a field with options, the ticked box is what this draft shows: tick the right one if it is different.', 576, 9)
+    .forEach(l => { text(l, 12, y, 9); y += 11; });
+
+  let section = null;
+  for (const f of m.fields) {
+    const label = wrap(f.label, 150, 9, true);
+    const options = f.options || [];
+    // a long value without options (marks, addresses) runs across both right-hand columns
+    const wide = !options.length && f.value && width(f.value, 9) > 118;
+    const value = f.value ? wrap(f.value, wide ? 420 : 118, 9) : [];
+    const codeW = options.length ? Math.max(...options.map(o => width(o.code, 8.5, true))) : 0;
+    const mx = 306 + Math.max(codeW + 6, 28); // meanings line up after the longest code
+    const opts = options.map(o => ({ ...o, lines: wrap(o.meaning, 588 - mx, 8.5) }));
+    const optH = opts.reduce((h, o) => h + o.lines.length * 10 + 1.5, 0);
+    const nx = wide ? 168 : 296;
+    const note = f.note ? wrap(f.note, 588 - nx, 8.5) : [];
+    const h = wide
+      ? Math.max(label.length * 11 + 10, value.length * 11 + note.length * 10) + 6
+      : Math.max(label.length * 11 + 10, value.length * 11, optH + note.length * 10) + 6;
+    if (f.section !== section) { heading(f.section); section = f.section; }
+    need(h);
+    label.forEach((l, i) => text(l, 12, y + i * 11, 9, { bold: true }));
+    doc.setTextColor(90);
+    text(f.status === 'fill' ? 'Fill' : 'Confirm', 12, y + label.length * 11 - 0.5, 7.5);
+    doc.setTextColor(0);
+    if (value.length) value.forEach((l, i) => text(l, 168, y + i * 11, 9));
+    else rule(168, 286, y + 1.5, 0.5, [1, 1.5]);
+    let oy = wide ? y + value.length * 11 : y;
+    for (const o of opts) {
+      box(296, oy, up(o.code) === up(f.value));
+      text(o.code, 306, oy, 8.5, { bold: true });
+      o.lines.forEach((l, i) => text(l, mx, oy + i * 10, 8.5));
+      oy += o.lines.length * 10 + 1.5;
+    }
+    doc.setTextColor(70);
+    note.forEach((l, i) => text(l, nx, oy + i * 10, 8.5));
+    doc.setTextColor(0);
+    y += h;
+  }
+
+  if (m.checks.length) {
+    heading('Checks');
+    for (const c of m.checks) {
+      const body = wrap(c.message, 420, 9);
+      need(body.length * 11 + 3);
+      text(c.severity === 'error' ? 'Error' : 'Check', 12, y, 9, { bold: true });
+      body.forEach((l, i) => text(l, 168, y + i * 11, 9));
+      y += body.length * 11 + 3;
+    }
+  }
+
+  if (m.glossary.length) {
+    heading('What the codes on this checklist mean');
+    for (const g of m.glossary) {
+      const body = wrap(g.meaning, 420, 8.5);
+      need(body.length * 10 + 2);
+      text(g.term, 12, y, 8.5, { bold: true, max: 150 });
+      body.forEach((l, i) => text(l, 168, y + i * 10, 8.5));
+      y += body.length * 10 + 2;
     }
   }
 }

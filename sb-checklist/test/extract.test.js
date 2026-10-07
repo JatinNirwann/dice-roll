@@ -115,10 +115,12 @@ test('invoice to job: fields, provenance and computed values', async () => {
   assert.equal(computeJob(job).invoices[0].fobInr, '6229350.00');
   const m = checklistModel(job);
   const fill = m.toConfirm.filter(r => r.status === 'fill').map(r => r.label);
-  assert.ok(fill.includes('Exporter class (merchant / manufacturer)'));
-  assert.ok(fill.includes('Item 1: scheme code'));
-  assert.ok(fill.includes('eSANCHIT IRN of the invoice'));
-  assert.ok(m.toConfirm.some(r => r.label === 'Port of loading code' && r.status === 'confirm'));
+  assert.ok(fill.includes('Merchant/Manufacturer R/F'));
+  assert.ok(fill.includes('Item 1: Scheme'));
+  assert.ok(fill.includes('IRN No'));
+  assert.ok(m.toConfirm.some(r => r.label === 'Port of Loading' && r.status === 'confirm' && r.value === 'TUGHLAKABAD (INTKD6)'));
+  // only fields printed on the checklist are asked about
+  assert.ok(!m.toConfirm.some(r => /Exporter type|Customs station|Consignee country/.test(r.label)));
   // GSTIN, IEC and dates from the invoice pass the format checks
   assert.ok(!validate(job).some(i => ['iec', 'gstn_id', 'invoice_date'].includes(i.field)));
 });
@@ -129,7 +131,7 @@ test('checklist PDF renders and carries the key values', async () => {
   const bytes = new Uint8Array(doc.output('arraybuffer'));
   const back = await readPdf(pdfjs, bytes);
   assert.ok(back.numPages >= 2);
-  for (const s of ['CHECK LIST FOR SHIPPING BILL', 'DEMO FORWARDERS', 'DF/101/26-27', '6229350.00', 'Not on the invoice - to be filled in by the CHA', 'PQRSX6789K']) {
+  for (const s of ['CHECK LIST FOR SHIPPING BILL', 'DEMO FORWARDERS', 'DF/101/26-27', '6229350.00', 'TO FILL OR CONFIRM ON THIS CHECKLIST', 'PQRSX6789K']) {
     assert.ok(back.text.includes(s), `missing ${s}`);
   }
 });
@@ -197,15 +199,15 @@ test('answers given for an exporter are remembered for the next invoice', async 
   // remembered answers no longer appear in the CHA's to-fill list
   const rows = checklistModel(next).toConfirm;
   const fill = rows.filter(r => r.status === 'fill').map(r => r.label);
-  assert.ok(!fill.includes('Exporter class (merchant / manufacturer)'));
-  assert.ok(fill.includes('Item 2: drawback serial no. and rate'));
-  assert.ok(rows.some(r => r.label === 'Item 2: scheme code' && r.status === 'confirm' && r.value === '60'));
+  assert.ok(!fill.includes('Merchant/Manufacturer R/F'));
+  assert.ok(fill.includes('Item 2: DrawBack (serial no.)'));
+  assert.ok(rows.some(r => r.label === 'Item 2: Scheme' && r.status === 'confirm' && r.value === '60'));
 });
 
 test('to-fill table groups the same question across items', async () => {
   const job = invoiceToJob(await read(refInvoice()), { jobNo: '9' });
   const labels = checklistModel(job).toConfirm.map(r => r.label);
-  assert.ok(labels.includes('All items: scheme code'));
-  assert.ok(!labels.some(l => /^Item 1: scheme code/.test(l)));
-  assert.ok(labels.includes('District of origin'));
+  assert.ok(labels.includes('All items: Scheme'));
+  assert.ok(!labels.some(l => /^Item 1: Scheme/.test(l)));
+  assert.ok(labels.includes('DOO (district of origin)'));
 });
