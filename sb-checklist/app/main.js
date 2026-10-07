@@ -13,13 +13,20 @@ import {
   emptyJob, normalizeJob, renumber, removeInvoice, removeItem, addInvoice, addItem, syncExchange,
   addStandardSwRows, invoiceAsDocument, fillIgstFromFob, nextJobFrom,
 } from '../src/job.js';
-import { h, saveFile, debounce, toast, store } from './dom.js';
+import { h, saveFile as saveRaw, debounce, toast, store, hosted } from './dom.js';
 import {
   SB_GROUPS, INVOICE_GROUPS, ITEM_GROUPS, DOC_GROUPS, ITEM_CHILD_TABLES, SB_CHILD_TABLES, TABLE_LABELS, SCREEN_OF,
 } from './layout.js';
 import SAMPLE from '../examples/sample-job.json';
 
 const DRAFT_KEY = 'sb-checklist:draft';
+
+/** Save a file and tell the person what happened (the hosted viewer may rename or decline it). */
+async function saveFile(name, text, type) {
+  const r = await saveRaw(name, text, type);
+  if (!r.saved) toast(r.code === 'declined' ? 'Not saved' : 'Saving files is not available here. Open the downloaded app file instead.');
+  else if (r.filename !== name) toast(`Saved as ${r.filename}. Rename it to ${name} before giving it to your CB.`);
+}
 const SCREEN_KEY = 'sb-checklist:screen';
 const SCREENS = [
   { id: 'job', label: 'Job' },
@@ -423,12 +430,13 @@ function screenReview() {
       h('div', { class: 'panel-head' }, h('h2', {}, 'Check and export'),
         h('div', { class: 'actions' },
           h('button', { class: 'btn primary', type: 'button', onClick: download, disabled: blocked || null, title: blocked ? 'Fix the errors below first' : null }, `Download ${flat.fileName}`),
-          h('button', { class: 'btn', type: 'button', onClick: print }, 'Print checklist'),
+          hosted ? null : h('button', { class: 'btn', type: 'button', onClick: print }, 'Print checklist'),
           h('button', { class: 'btn', type: 'button', onClick: () => saveFile(`checklist-${job.settings.jobNo || 'draft'}.html`, html, 'text/html') }, 'Save checklist (.html)'),
           h('button', { class: 'btn', type: 'button', onClick: () => saveFile(`job-${job.settings.jobNo || 'draft'}.json`, JSON.stringify(job, null, 1), 'application/json') }, 'Save job file'))),
       h('p', { class: 'lede' }, blocked
         ? `${sum.errors} error(s) must be fixed before the .sb file can be downloaded. Warnings are for you and the CB to look at.`
         : 'Send the checklist to the exporter for approval and the .sb file with it to your Customs Broker, who signs it with their DSC and uploads it to ICEGATE.'),
+      hosted ? h('p', { class: 'hint' }, 'In this hosted view, save the checklist as .html and print it from your browser. The .sb file is saved with .txt added; rename it before use.') : null,
       issueList()),
     h('section', { class: 'panel' }, h('div', { class: 'panel-head' }, h('h2', {}, 'Checklist preview')), frame),
     h('section', { class: 'panel' },

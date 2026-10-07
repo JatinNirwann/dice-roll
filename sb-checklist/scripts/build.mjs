@@ -43,3 +43,12 @@ ${js}
 mkdirSync(new URL('dist/', root), { recursive: true });
 writeFileSync(new URL('dist/sb-checklist.html', root), html);
 console.log(`dist/sb-checklist.html ${(html.length / 1024).toFixed(0)} KB`);
+
+// `--hosted <file>` also writes the page body for the claude.ai artifact host, which supplies
+// its own doctype/head/body wrapper.
+const at = process.argv.indexOf('--hosted');
+if (at > 0 && process.argv[at + 1]) {
+  const body = html.slice(html.indexOf('<title>'), html.indexOf('</head>')) + html.slice(html.indexOf('<body>') + 6, html.lastIndexOf('</body>'));
+  writeFileSync(process.argv[at + 1], body);
+  console.log(`${process.argv[at + 1]} (hosted variant)`);
+}

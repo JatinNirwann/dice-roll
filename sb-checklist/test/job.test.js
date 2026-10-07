@@ -164,3 +164,11 @@ test('spec module: 32 parts, contiguous fields, every link resolvable', () => {
     assert.ok(ids(tag).includes(f), `${tag}.${f}`);
   }
 });
+
+test('every segment of a fresh SB can be edited somewhere in the app', async () => {
+  const { ITEM_CHILD_TABLES, SB_CHILD_TABLES } = await import('../app/layout.js');
+  const onScreen = new Set(['SB', 'INVOICE', 'EXCHANGE', 'ITEM', 'SUPPORTINGDOCS', ...ITEM_CHILD_TABLES, ...SB_CHILD_TABLES.map(t => t.tag)]);
+  const fresh = TABLES.filter(t => t.fresh).map(t => t.tag);
+  assert.deepEqual(fresh.filter(t => !onScreen.has(t)), []);
+  assert.equal(fresh.length, 27);
+});

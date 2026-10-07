@@ -19,19 +19,39 @@ export function h(tag, attrs, ...children) {
   return el;
 }
 
-/** Save text as a file. ICEGATE files must keep ASCII 29 and CRLF exactly, so no conversion. */
-export function saveFile(name, text, type = 'text/plain') {
-  const bytes = new Uint8Array(text.length);
-  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i) & 0xff;
-  const blob = type.startsWith('text/html') || type === 'application/json'
-    ? new Blob([text], { type: `${type};charset=utf-8` })
-    : new Blob([bytes], { type });
+/** True when the page runs inside the claude.ai artifact viewer rather than from a local file. */
+export const hosted = typeof window !== 'undefined' && Boolean(window.claude?.use);
+let downloadsCap;
+
+/**
+ * Save text as a file. ICEGATE files must keep ASCII 29 and CRLF exactly, so no conversion
+ * (the text is plain ASCII, so the bytes are the same however it is encoded).
+ * Opened from disk this is an ordinary browser download. Inside the claude.ai viewer the
+ * viewer confirms each save, and only some extensions are allowed there: other files get
+ * ".txt" added. Resolves { saved, filename, code }.
+ */
+export async function saveFile(name, text, type = 'text/plain') {
+  if (hosted) {
+    downloadsCap ||= window.claude.use('downloads').catch(() => null);
+    const dl = await downloadsCap;
+    if (dl) {
+      const filename = /\.(json|html|txt|csv|md)$/i.test(name) ? name : `${name}.txt`;
+      try {
+        await dl.save({ filename, data: text });
+        return { saved: true, filename };
+      } catch (e) {
+        return { saved: false, filename, code: e?.code || 'unavailable' };
+      }
+    }
+  }
+  const blob = new Blob([text], { type: `${type};charset=utf-8` });
   const url = URL.createObjectURL(blob);
   const a = h('a', { href: url, download: name });
   document.body.append(a);
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return { saved: true, filename: name };
 }
 
 export function debounce(fn, ms) {
