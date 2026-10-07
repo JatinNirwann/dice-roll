@@ -33,6 +33,9 @@ export const SCHEME_TABLES = {
   '73': { LICENCE: 'Y', DBK: 'B', JOBWORK: 'Y' },
   '74': { LICENCE: 'Y', DBK: 'B' },
   '75': { LICENCE: 'Y', DEPB: 'Y', DEPBPARENT: 'O', DBK: 'B' },
+  // Not in the v3.5 table: "DBK AND ROSCTL" (drawback with the RoSCTL rebate for garments),
+  // used on CHA checklists with a drawback serial for every item.
+  '60': { DBK: 'Y', ITEMRAWMTRL: 'O' },
   '99': {},
 };
 

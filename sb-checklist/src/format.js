@@ -169,3 +169,11 @@ export function inr(v, places = 2) {
   const rest = i.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',');
   return (r.startsWith('-') ? '-' : '') + (rest ? `${rest},${last3}` : last3) + (f ? `.${f}` : '');
 }
+
+/** International grouping for foreign-currency amounts (153,392.65). */
+export function fc(v, places = 2) {
+  const r = round(v, places);
+  if (r === null) return '';
+  const [i, f] = r.replace('-', '').split('.');
+  return (r.startsWith('-') ? '-' : '') + i.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + (f ? `.${f}` : '');
+}

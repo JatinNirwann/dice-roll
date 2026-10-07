@@ -5,6 +5,8 @@
 
 import { emptyJob } from './job.js';
 import { STANDARD_CURRENCIES } from './lookups.js';
+import { applyMemory } from './memory.js';
+import { mul, div, cmp, round } from './format.js';
 
 /** Split text into pieces of at most `n` characters at word boundaries. */
 export function chunk(text, n) {
@@ -38,11 +40,13 @@ export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId =
   const prov = {};
   const p = data.provenance || {};
   const from = (path, fallback = 'invoice') => p[path] || fallback;
+  // Shipping Bill text is in capitals, as CHAs write it.
   const put = (rec, field, value, provKey, how) => {
     if (value === null || value === undefined || value === '') return;
-    rec[field] = String(value);
+    rec[field] = String(value).toUpperCase();
     prov[provKey] = how;
   };
+  const caps = (lines) => (lines || []).map(l => String(l).toUpperCase());
 
   Object.assign(job.settings, { jobNo: String(jobNo || ''), cbName, filerId });
   if (jobDate) job.settings.jobDate = jobDate;
@@ -130,12 +134,15 @@ export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId =
   });
 
   job.extra.names = {};
-  for (const port of [loading, s.dischargePort, s.finalDestination]) if (port?.code && port.name) job.extra.names[port.code] = port.name;
+  // First name wins: when the final destination shares the discharge port's code, the port's
+  // own name ("JEBEL ALI") is kept rather than the city ("DUBAI UAE").
+  for (const port of [loading, s.dischargePort, s.finalDestination]) if (port?.code && port.name && !job.extra.names[port.code]) job.extra.names[port.code] = port.name;
   job.extra.invoice = {
     fileName,
-    exporterAddress: e.address || [],
-    consigneeAddress: c.address || [],
-    buyer: data.buyer || null,
+    exporterAddress: caps(e.address),
+    consigneeAddress: caps(c.address),
+    buyer: data.buyer ? { name: String(data.buyer.name || '').toUpperCase(), address: caps(data.buyer.address) } : null,
+    invoiceRate: data.exchangeRate || null,
     packageNumbers: s.packageNumbers || null,
     packageKind: s.packageKind || null,
     termsRaw: iv.termsRaw || null,
@@ -144,4 +151,53 @@ export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId =
   };
   job.extra.provenance = prov;
   return job;
+}
+
+const blankV = (v) => v === undefined || v === null || String(v).trim() === '';
+
+/**
+ * Present market value suggested the way CHAs fill it: the unit price in INR
+ * (unit price x exchange rate / number of units). Only blank or still-suggested values change.
+ */
+export function suggestDerived(job) {
+  const prov = ((job.extra ||= {}).provenance ||= {});
+  const cur = String(job.records.INVOICE?.[0]?.invoice_currency || '').toUpperCase();
+  const ex = (job.records.EXCHANGE || []).find(e => String(e.currency_code || '').toUpperCase() === cur);
+  const rate = cur === 'INR' ? '1' : ex?.rate;
+  (job.records.ITEM || []).forEach((it, n) => {
+    const key = `ITEM.${n}.pmv`;
+    if (!blankV(it.pmv) && prov[key] !== 'suggested') return;
+    const units = blankV(it.no_of_units) ? '1' : it.no_of_units;
+    const pmv = !blankV(it.unit_price) && cmp(rate, 0) > 0 && cmp(units, 0) > 0 ? round(div(6, mul(6, it.unit_price, rate), units), 2) : null;
+    if (pmv) { it.pmv = pmv; prov[key] = 'suggested'; } else if (prov[key] === 'suggested') { delete it.pmv; delete prov[key]; }
+  });
+  return job;
+}
+
+/**
+ * Finish an imported job with what the forwarder has set up: the CHA licence, notified
+ * exchange rates, answers remembered for this exporter, default marks and end use, and the
+ * suggested PMV. `settings` = { chaLicence, rates: { USD: '95.10' }, defaultMarks, defaultEndUse }.
+ */
+export function prepareImportedJob(job, settings = {}, profiles = {}) {
+  const prov = ((job.extra ||= {}).provenance ||= {});
+  const sb = job.records.SB[0];
+  if (settings.chaLicence && blankV(sb.cha_license_no)) { sb.cha_license_no = String(settings.chaLicence).toUpperCase(); prov['SB.cha_license_no'] = 'entered'; }
+  const cur = String(job.records.INVOICE?.[0]?.invoice_currency || '').toUpperCase();
+  const notified = settings.rates?.[cur];
+  if (cur && cur !== 'INR' && !blankV(notified)) {
+    const ex = job.records.EXCHANGE[0] || (job.records.EXCHANGE[0] = { currency_code: cur, is_standard_currency: STANDARD_CURRENCIES.has(cur) ? 'Y' : 'N' });
+    const fromInvoice = job.extra.invoice?.invoiceRate;
+    ex.rate = String(notified).trim();
+    prov['EXCHANGE.0.rate'] = 'entered';
+    if (fromInvoice && cmp(fromInvoice, ex.rate) !== 0) {
+      job.extra.invoice.notes.push(`The invoice's INR values use ${fromInvoice} per ${cur}; the notified rate entered is ${ex.rate}. INR values on this checklist use ${ex.rate}.`);
+    }
+  }
+  applyMemory(profiles, job);
+  if (settings.defaultMarks && blankV(sb.marks_and_numbers)) { sb.marks_and_numbers = String(settings.defaultMarks).toUpperCase(); prov['SB.marks_and_numbers'] = 'entered'; }
+  (job.records.ITEM || []).forEach((it, n) => {
+    if (settings.defaultEndUse && blankV(it.end_use)) { it.end_use = String(settings.defaultEndUse).toUpperCase(); prov[`ITEM.${n}.end_use`] = 'entered'; }
+  });
+  return suggestDerived(job);
 }

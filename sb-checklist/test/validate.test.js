@@ -183,3 +183,11 @@ test('review fixes: duplicates, scheme code, third party, inverse rules', () => 
   j4.records.INVOICE[0].payment_period_days = '180';
   assert.ok(find(validate(j4), /180 days/, 'warning'));
 });
+
+test('scheme 60 (drawback and RoSCTL) needs drawback rows', () => {
+  const job = sample();
+  job.records.ITEM[0].scheme_code = '60';
+  assert.ok(!find(validate(job), /not in the spec's scheme checklist/));
+  job.records.DBK = [];
+  assert.ok(find(validate(job), /Scheme 60 needs DBK details/));
+});

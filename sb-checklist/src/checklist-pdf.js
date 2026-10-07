@@ -4,7 +4,7 @@
 
 import { computeJob } from './compute.js';
 import { validate } from './validate.js';
-import { sanitize, toYmd, ymdToDisplay, inr, cmp, sub } from './format.js';
+import { sanitize, toYmd, ymdToDisplay, inr, fc, cmp, sub } from './format.js';
 import { tableByTag } from './flatfile.js';
 import { GST_STATES } from './lookups.js';
 
@@ -56,22 +56,40 @@ function confirmList(job) {
   if (up(inv.invoice_currency) !== 'INR') {
     add(`Exchange rate (1 ${up(inv.invoice_currency) || 'FC'} in INR)`, ex.rate, 'EXCHANGE.0.rate', 'Worked out from the invoice INR total; use the notified rate for the date of filing.');
   }
+  const itemRows = [];
+  const addItem = (srNo, label, value, provKey, note = '') => {
+    const how = blank(value) ? 'fill' : prov[provKey] === 'suggested' ? 'confirm' : null;
+    if (how) itemRows.push({ srNo, label, value: blank(value) ? '' : String(value), status: how, note });
+  };
+  add('District of origin', job.extra?.districtOfOrigin, 'extra.districtOfOrigin', 'District code where the goods are made.');
   (job.records.ITEM || []).forEach((it, n) => {
-    const tag = `Item ${it.item_sr_no}`;
+    const tag = it.item_sr_no;
+    const add = (label, value, provKey, note) => addItem(tag, label.replace(/^\d+: /, ''), value, provKey, note);
     const k = `${Number(it.invoice_sr_no)}/${Number(it.item_sr_no)}`;
-    add(`${tag}: RITC (ITC-HS)`, it.ritc_code, `ITEM.${n}.ritc_code`);
-    add(`${tag}: unit (UQC)`, it.unit_of_measurement, `ITEM.${n}.unit_of_measurement`, 'Customs unit code for the unit printed on the invoice.');
-    add(`${tag}: scheme code`, it.scheme_code, `ITEM.${n}.scheme_code`, 'e.g. 19 drawback, 00 free SB.');
+    add('RITC (ITC-HS)', it.ritc_code, `ITEM.${n}.ritc_code`);
+    add('unit (UQC)', it.unit_of_measurement, `ITEM.${n}.unit_of_measurement`, 'Customs unit code for the unit printed on the invoice.');
+    add('scheme code', it.scheme_code, `ITEM.${n}.scheme_code`, 'e.g. 19 drawback, 60 drawback and RoSCTL, 00 free SB.');
     const dbk = (job.records.DBK || []).find(d => `${Number(d.invoice_sr_no)}/${Number(d.item_sr_no)}` === k);
     const scheme = String(it.scheme_code || '').trim().padStart(2, '0');
-    if (!dbk && (blank(it.scheme_code) || !['00', '99'].includes(scheme))) add(`${tag}: drawback serial no. and rate`, '', '', blank(it.scheme_code) ? 'If drawback is claimed.' : '');
-    add(`${tag}: end use`, it.end_use, `ITEM.${n}.end_use`, 'e.g. GNX200.');
-    add(`${tag}: present market value (INR)`, it.pmv, `ITEM.${n}.pmv`);
-    add(`${tag}: RoDTEP claim (reward item)`, it.reward_item && meaning('ITEM', 'reward_item', it.reward_item), `ITEM.${n}.reward_item`);
-    add(`${tag}: IGST payment status`, it.igst_payment_status && meaning('ITEM', 'igst_payment_status', it.igst_payment_status), `ITEM.${n}.igst_payment_status`, 'P when IGST is paid, LUT when exported under LUT.');
-    const sw = (job.records.SW_INFO_TYPE || []).filter(r => `${Number(r.invoice_sr_no)}/${Number(r.item_sr_no)}` === k);
-    if (!sw.some(r => up(r.info_qualifier) === 'DOO')) add(`${tag}: district of origin`, '', '');
+    if (!dbk?.dbk_serial_no && (blank(it.scheme_code) || !['00', '99'].includes(scheme))) add('drawback serial no. and rate', '', '', blank(it.scheme_code) ? 'If drawback is claimed.' : '');
+    else if (dbk?.dbk_serial_no) add('drawback serial no.', dbk.dbk_serial_no, `DBK.${k}.dbk_serial_no`);
+    add('end use', it.end_use, `ITEM.${n}.end_use`, 'e.g. GNX200.');
+    if (blank(it.pmv)) add('present market value (INR)', '', `ITEM.${n}.pmv`, 'Usually the unit price in INR.');
+    add('RoDTEP / RoSCTL claim (reward item)', it.reward_item && meaning('ITEM', 'reward_item', it.reward_item), `ITEM.${n}.reward_item`);
+    add('IGST payment status', it.igst_payment_status && meaning('ITEM', 'igst_payment_status', it.igst_payment_status), `ITEM.${n}.igst_payment_status`, 'P when IGST is paid, LUT when exported under LUT.');
   });
+  // One row per question: "Items 1, 2, 3: scheme code" instead of a row per item.
+  const merged = new Map();
+  for (const r of itemRows) {
+    const key = `${r.label}|${r.status}|${r.value}|${r.note}`;
+    if (!merged.has(key)) merged.set(key, { ...r, items: [] });
+    merged.get(key).items.push(r.srNo);
+  }
+  const count = (job.records.ITEM || []).length;
+  for (const r of merged.values()) {
+    const who = count === 1 ? `Item ${r.items[0]}` : r.items.length === count ? 'All items' : `Item${r.items.length > 1 ? 's' : ''} ${r.items.join(', ')}`;
+    rows.push({ label: `${who}: ${r.label}`, value: r.value, status: r.status, note: r.note });
+  }
   if (!(job.records.SUPPORTINGDOCS || []).some(d => !blank(d.image_reference_number))) add('eSANCHIT IRN of the invoice', '', '', 'Upload the invoice on eSANCHIT and quote its IRN.');
   return rows;
 }
@@ -125,7 +143,8 @@ export function checklistModel(job, { now = new Date() } = {}) {
       `IEC: ${sb.iec || '-'}${star('SB.iec')}   Branch: ${sb.branch_sr_no ?? '-'}${star('SB.branch_sr_no')}`,
       `GSTIN: ${sb.gstn_id || '-'} (${sb.gstn_type || '-'}${star('SB.gstn_type')})`,
       `AD code: ${sb.ad_code || '-'}`,
-      `State of origin: ${sb.state_of_origin || '-'}${star('SB.state_of_origin')}`,
+      `State of origin: ${sb.state_of_origin || '-'}${star('SB.state_of_origin')}   District: ${job.extra?.districtOfOrigin || '-'}`,
+      `Class: ${sb.exporter_class ? meaning('SB', 'exporter_class', sb.exporter_class) : '-'}`,
     ),
     consignee: lines(sb.consignee_name, x.consigneeAddress?.length ? x.consigneeAddress : [sb.consignee_address1, sb.consignee_address2, sb.consignee_address3, sb.consignee_address4], `Country: ${sb.consignee_country || '-'}${star('SB.consignee_country')}`),
     buyer: x.buyer?.name ? lines(x.buyer.name, x.buyer.address || []) : lines('Same as consignee'),
@@ -137,6 +156,7 @@ export function checklistModel(job, { now = new Date() } = {}) {
       ['Gross weight', blank(sb.gross_weight) ? '' : `${sb.gross_weight} ${sb.unit_of_measurement || ''}`],
       ['Net weight', blank(sb.net_weight) ? '' : `${sb.net_weight} ${sb.unit_of_measurement || ''}`],
       ['Nature of cargo', sb.nature_of_cargo ? meaning('SB', 'nature_of_cargo', sb.nature_of_cargo) : ''],
+      ['Marks & nos.', sb.marks_and_numbers || ''],
     ].map(([k, v]) => [k, sanitize(v)]),
     invoice: [
       ['Invoice no. / date', `${inv.invoice_no || '-'}  dated ${date(inv.invoice_date) || '-'}`],
@@ -146,15 +166,15 @@ export function checklistModel(job, { now = new Date() } = {}) {
       ['Exchange rate', ic.rate ? `1 ${ic.currency} = INR ${ic.rate}${star('EXCHANGE.0.rate')}` : 'not entered'],
     ].map(([k, v]) => [k, sanitize(v)]),
     values: [
-      ['Invoice value', ic.valueFc ? `${ic.currency} ${money(ic.valueFc)}` : ''],
-      ['FOB value', ic.fobFc ? `${ic.currency} ${money(ic.fobFc)}${ic.fobExact ? '' : ' (est.)'}` : ''],
+      ['Invoice value', ic.valueFc ? `${ic.currency} ${fc(ic.valueFc)}` : ''],
+      ['FOB value', ic.fobFc ? `${ic.currency} ${fc(ic.fobFc)}${ic.fobExact ? '' : ' (est.)'}` : ''],
       ['Invoice value (INR)', money(ic.valueInr)],
       ['FOB value (INR)', money(ic.fobInr)],
       ['IGST (INR)', money(ic.igstInr)],
       ['Drawback (INR, est.)', money(ic.dbkInr)],
-      ['RoDTEP (INR, est.)', money(ic.rodtepInr)],
+      ['RoDTEP / RoSCTL (INR, est.)', money(ic.rodtepInr)],
     ].filter(([, v]) => !blank(v)),
-    items: calc.items.map((row) => {
+    items: calc.items.map((row, n) => {
       const it = row.record;
       const dbk = (job.records.DBK || []).find(d => `${Number(d.invoice_sr_no)}/${Number(d.item_sr_no)}` === row.key);
       return {
@@ -163,11 +183,12 @@ export function checklistModel(job, { now = new Date() } = {}) {
         ritc: `${it.ritc_code || ''}`,
         qty: `${it.quantity || ''} ${it.unit_of_measurement || ''}`.trim(),
         price: blank(it.unit_price) ? '' : `${it.unit_price} / ${it.no_of_units || 1} ${it.unit_of_rate || ''}`.trim(),
-        amount: money(row.valueFc),
+        amount: blank(row.valueFc) ? '' : fc(row.valueFc),
         fobInr: money(row.fobInr),
         taxable: money(it.taxable_value),
         igst: blank(it.igst_amount) ? '' : `${money(it.igst_amount)}${row.igstRate ? ` @${row.igstRate}%` : ''}`,
         scheme: it.scheme_code || '',
+        pmv: blank(it.pmv) ? '' : `${money(it.pmv)}${prov[`ITEM.${n}.pmv`] === 'suggested' ? ' *' : ''}`,
         dbk: dbk ? `${dbk.dbk_serial_no || ''}${row.dbkInr ? ` ${money(row.dbkInr)}` : ''}` : '',
       };
     }),
@@ -223,9 +244,9 @@ export function renderChecklistPdf(jsPDF, autoTable, job, { now = new Date() } =
 
   autoTable(doc, {
     ...base, startY: y,
-    head: [['Sl', 'Description', 'RITC', 'Quantity', 'Unit price', 'Amount', 'FOB (INR)', 'Taxable value (INR)', 'IGST (INR)', 'Scheme', 'Drawback']],
-    body: m.items.map(i => [i.sl, i.description, i.ritc, i.qty, i.price, i.amount, i.fobInr, i.taxable, i.igst, i.scheme, i.dbk]),
-    columnStyles: { 0: { cellWidth: 8 }, 1: { cellWidth: 58 }, 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' } },
+    head: [['Sl', 'Description', 'RITC', 'Quantity', 'Unit price', 'Amount', 'FOB (INR)', 'PMV (INR)', 'Taxable value (INR)', 'IGST (INR)', 'Scheme', 'Drawback']],
+    body: m.items.map(i => [i.sl, i.description, i.ritc, i.qty, i.price, i.amount, i.fobInr, i.pmv, i.taxable, i.igst, i.scheme, i.dbk]),
+    columnStyles: { 0: { cellWidth: 8 }, 1: { cellWidth: 52 }, 5: { halign: 'right' }, 6: { halign: 'right' }, 7: { halign: 'right' }, 8: { halign: 'right' }, 9: { halign: 'right' } },
   });
   y = doc.lastAutoTable.finalY + 3;
 

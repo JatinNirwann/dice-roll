@@ -8,7 +8,8 @@ import { jsPDF } from 'jspdf';
 import { autoTable } from 'jspdf-autotable';
 import { readPdf } from '../src/pdftext.js';
 import { extractInvoice } from '../src/extract.js';
-import { invoiceToJob } from '../src/invoice2job.js';
+import { invoiceToJob, prepareImportedJob, suggestDerived } from '../src/invoice2job.js';
+import { learn, applyMemory, forget } from '../src/memory.js';
 import { renderChecklistPdf, checklistModel } from '../src/checklist-pdf.js';
 import { computeJob } from '../src/compute.js';
 import { normalizeJob } from '../src/job.js';
@@ -32,10 +33,13 @@ function load() {
     const raw = JSON.parse(store.get(KEY) || 'null');
     if (raw && Array.isArray(raw.invoices)) {
       raw.invoices = raw.invoices.map(x => ({ ...x, job: normalizeJob(x.job) }));
-      return { settings: { preparedBy: '', nextJobNo: '', chaLicence: '', ...raw.settings }, invoices: raw.invoices, selected: raw.selected ?? null };
+      return { settings: { ...defaultSettings(), ...raw.settings, rates: { ...defaultSettings().rates, ...raw.settings?.rates } }, invoices: raw.invoices, selected: raw.selected ?? null, profiles: raw.profiles || {} };
     }
   } catch { /* start fresh */ }
-  return { settings: { preparedBy: '', nextJobNo: '', chaLicence: '' }, invoices: [], selected: null };
+  return { settings: defaultSettings(), invoices: [], selected: null, profiles: {} };
+}
+function defaultSettings() {
+  return { preparedBy: '', nextJobNo: '', chaLicence: '', defaultMarks: '', defaultEndUse: '', rates: { USD: '', EUR: '', GBP: '', AED: '' } };
 }
 const save = debounce(() => store.set(KEY, JSON.stringify(state)), 300);
 const current = () => state.invoices.find(x => x.id === state.selected) || null;
@@ -56,7 +60,7 @@ async function importFiles(files) {
       const jobNo = state.settings.nextJobNo;
       const job = invoiceToJob(data, { jobNo, cbName: state.settings.preparedBy, fileName: file.name });
       if (!pdf.hasText) job.extra.invoice.notes.push('This PDF has no text layer (it is a scanned image), so nothing could be read automatically. Type the details, or ask the exporter for the PDF from their billing software.');
-      if (state.settings.chaLicence) { job.records.SB[0].cha_license_no = state.settings.chaLicence; job.extra.provenance['SB.cha_license_no'] = 'entered'; }
+      prepareImportedJob(job, state.settings, state.profiles);
       const invNo = job.records.INVOICE[0].invoice_no;
       if (invNo && state.invoices.some(x => x.job.records.INVOICE?.[0]?.invoice_no === invNo)) toast(`Invoice ${invNo} was already imported; added again.`);
       const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -77,12 +81,13 @@ async function importFiles(files) {
 
 function provKey(path) {
   const [t, f] = path.split('.');
-  if (t === 'settings') return path;
+  if (t === 'settings' || t === 'extra') return path;
   if (t === 'SB') return `SB.${f}`;
   return `${t}.0.${f}`;
 }
 function getRec(job, t) {
   if (t === 'settings') return job.settings;
+  if (t === 'extra') return job.extra;
   job.records[t] ||= [];
   if (!job.records[t][0]) job.records[t][0] = t === 'INVOICE' ? { invoice_sr_no: '1' } : t === 'EXCHANGE' ? { currency_code: job.records.INVOICE?.[0]?.invoice_currency || '', is_standard_currency: 'Y' } : {};
   return job.records[t][0];
@@ -93,8 +98,11 @@ function badge(job, key, value) {
   if (blank(value)) return h('span', { class: 'src missing', title: 'Not on the invoice: fill in or leave for the CHA' }, 'missing');
   if (how === 'invoice') return h('span', { class: 'src inv', title: 'Read from the invoice' }, 'invoice');
   if (how === 'suggested') return h('span', { class: 'src sug', title: 'Worked out from the invoice: confirm' }, 'suggested');
+  if (how === 'remembered') return h('span', { class: 'src rem', title: 'Filled in from an earlier job for this exporter' }, 'remembered');
   return h('span', { class: 'src ent', title: 'Entered by you' }, 'entered');
 }
+
+const refreshers = new Map(); // provenance key -> refresh the input's value and badge
 
 function input(job, rec, field, key, opts = {}) {
   const id = `q-${key.replace(/[^\w]/g, '_')}`;
@@ -105,6 +113,10 @@ function input(job, rec, field, key, opts = {}) {
     rec[field] = e.target.value;
     (job.extra.provenance ||= {})[key] = 'entered';
     if (opts.onChange) opts.onChange(e.target.value);
+    if (opts.derives) {
+      suggestDerived(job);
+      for (const [k, fn] of refreshers) if (/\.pmv$/.test(k)) fn();
+    }
     refresh();
     changed();
   };
@@ -117,6 +129,7 @@ function input(job, rec, field, key, opts = {}) {
     el = h('input', { id, type: opts.type || 'text', value, class: opts.code ? 'code' : null, inputmode: opts.num ? 'decimal' : null, autocomplete: 'off', spellcheck: 'false', onInput: onChange, placeholder: opts.placeholder || null });
   }
   refresh();
+  refreshers.set(key, () => { el.value = rec[field] ?? ''; refresh(); });
   return h('div', { class: `field${opts.wide ? ' wide' : ''}` }, h('label', { for: id }, opts.label, holder), el, opts.hint ? h('div', { class: 'hint' }, opts.hint) : null);
 }
 
@@ -130,6 +143,7 @@ const GROUPS = [
     f('SB.exporter_name', 'Exporter name', { wide: true }), f('SB.iec', 'IEC', { code: true }), f('SB.gstn_id', 'GSTIN', { code: true }),
     f('SB.ad_code', 'AD code', { code: true }), f('SB.exporter_class', 'Exporter class', { options: allowed('SB', 'exporter_class') }),
     f('SB.exporter_type', 'Exporter type', { options: allowed('SB', 'exporter_type') }), f('SB.state_of_origin', 'State of origin (code)', { code: true, hint: 'GST state code, e.g. 07 Delhi' }),
+    f('extra.districtOfOrigin', 'District of origin (code)', { code: true, hint: 'District code where the goods are made' }),
   ] },
   { title: 'Consignee and buyer', fields: [
     f('SB.consignee_name', 'Consignee name', { wide: true }), f('SB.consignee_country', 'Consignee country', { code: true }),
@@ -140,19 +154,20 @@ const GROUPS = [
     f('SB.country_of_discharge', 'Country of discharge', { code: true }), f('SB.port_of_final_destination', 'Final destination port', { code: true, port: true }),
     f('SB.country_of_final_destination', 'Country of final destination', { code: true }), f('SB.nature_of_cargo', 'Nature of cargo', { options: allowed('SB', 'nature_of_cargo') }),
     f('SB.total_packages', 'Total packages', { num: true }), f('SB.gross_weight', 'Gross weight (kg)', { num: true }), f('SB.net_weight', 'Net weight (kg)', { num: true }),
+    f('SB.marks_and_numbers', 'Marks & numbers', { wide: true }),
   ] },
   { title: 'Invoice', fields: [
     f('INVOICE.invoice_no', 'Invoice number', { code: true }), f('INVOICE.invoice_date', 'Invoice date', { type: 'date' }),
     f('INVOICE.invoice_currency', 'Currency', { code: true, onChange: 'currency' }), f('INVOICE.nature_of_contract', 'Terms', { options: allowed('INVOICE', 'nature_of_contract') }),
     f('INVOICE.add_freight', 'Unit price includes', { options: allowed('INVOICE', 'add_freight') }), f('INVOICE.nature_of_payment', 'Payment', { options: allowed('INVOICE', 'nature_of_payment') }),
-    f('INVOICE.payment_period_days', 'Payment period (days)', { num: true }), f('EXCHANGE.rate', 'Exchange rate (INR)', { num: true, hint: 'Notified rate for 1 unit of the invoice currency' }),
+    f('INVOICE.payment_period_days', 'Payment period (days)', { num: true }), f('EXCHANGE.rate', 'Exchange rate (INR)', { num: true, derives: true, hint: 'Notified rate for 1 unit of the invoice currency' }),
   ] },
 ];
 
 const ITEM_FIELDS = [
   { id: 'description_1', label: 'Description', wide: true }, { id: 'ritc_code', label: 'RITC (8 digits)', code: true },
   { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit (UQC)', code: true, sync: 'unit_of_rate' },
-  { id: 'unit_price', label: 'Unit price', num: true }, { id: 'scheme_code', label: 'Scheme code', code: true, hint: '19 drawback, 00 free' },
+  { id: 'unit_price', label: 'Unit price', num: true, derives: true }, { id: 'scheme_code', label: 'Scheme code', code: true, hint: '19 drawback, 00 free' },
   { id: 'end_use', label: 'End use', code: true }, { id: 'pmv', label: 'Present market value (INR)', num: true },
   { id: 'reward_item', label: 'RoDTEP claim', options: allowed('ITEM', 'reward_item') }, { id: 'igst_payment_status', label: 'IGST status', options: allowed('ITEM', 'igst_payment_status') },
   { id: 'taxable_value', label: 'Taxable value (INR)', num: true }, { id: 'igst_amount', label: 'IGST amount (INR)', num: true },
@@ -180,7 +195,7 @@ function itemCard(job, it, n) {
       ITEM_FIELDS.map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, { ...d, onChange: d.sync ? (v) => { it[d.sync] = v; } : null })),
       input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'Drawback serial no.', code: true, hint: 'e.g. 640402B' }),
       xInput('dbkRate', 'Drawback rate (INR per unit)'), xInput('dbkPercent', 'Drawback rate (% of FOB)'),
-      xInput('rodtepPercent', 'RoDTEP rate (% of FOB)'), xInput('igstRate', 'IGST rate %')));
+      xInput('rodtepPercent', 'RoDTEP / RoSCTL rate (% of FOB)'), xInput('igstRate', 'IGST rate %')));
 }
 
 // ---------------------------------------------------------------------------------
@@ -197,12 +212,23 @@ function settingsPanel() {
     const id = `s-${k}`;
     return h('div', { class: 'field' }, h('label', { for: id }, label), h('input', { id, type: 'text', value: st[k] || '', class: k === 'chaLicence' ? 'code' : null, onInput: (e) => { st[k] = e.target.value; save(); } }), hint ? h('div', { class: 'hint' }, hint) : null);
   };
+  const rate = (cur) => {
+    const id = `s-rate-${cur}`;
+    return h('div', { class: 'field' }, h('label', { for: id }, `${cur} rate (INR)`),
+      h('input', { id, type: 'text', inputmode: 'decimal', value: st.rates[cur] || '', onInput: (e) => { st.rates[cur] = e.target.value.trim(); save(); } }));
+  };
   return h('details', { class: 'child', open: !state.invoices.length || null },
     h('summary', {}, 'Your details (kept for every invoice)'),
     h('div', { class: 'grid' },
       set('preparedBy', 'Prepared by (your company)', 'Printed on the checklist.'),
       set('nextJobNo', 'Next job number', 'Each imported invoice takes the next number.'),
-      set('chaLicence', 'CHA licence number (optional)', 'e.g. ABCDE1234FCH001')));
+      set('chaLicence', 'CHA licence number (optional)', 'e.g. ABCDE1234FCH001'),
+      set('defaultEndUse', 'Default end use (optional)', 'Used when nothing is remembered, e.g. GNX200'),
+      h('div', { class: 'field wide' }, h('label', { for: 's-defaultMarks' }, 'Default marks & numbers (optional)'),
+        h('textarea', { id: 's-defaultMarks', rows: 2, onInput: (e) => { st.defaultMarks = e.target.value; save(); } }, st.defaultMarks || ''))),
+    h('div', { class: 'group-title' }, 'Notified exchange rates'),
+    h('p', { class: 'hint' }, 'Customs rates for export (CBIC notification). Update them when new rates are notified; new invoices use them instead of the rate worked out from the invoice.'),
+    h('div', { class: 'grid' }, Object.keys(st.rates).map(rate)));
 }
 
 function dropZone() {
@@ -239,6 +265,7 @@ function statusCounts(job) {
 function reviewPanel(entry) {
   const job = entry.job;
   liveCalcs.length = 0;
+  refreshers.clear();
   const names = (job.extra.names ||= {});
   const groups = GROUPS.map(g => h('div', {},
     h('div', { class: 'group-title' }, g.title),
@@ -261,6 +288,8 @@ function reviewPanel(entry) {
       h('h2', {}, `Job ${job.settings.jobNo || '—'}`, h('span', { class: 'muted' }, ` · ${entry.fileName}`)),
       h('div', { class: 'actions' },
         h('button', { class: 'btn primary', type: 'button', onClick: () => downloadPdf(entry) }, 'Download checklist PDF'),
+        state.profiles[up(job.records.SB?.[0]?.iec)] ? h('button', { class: 'btn', type: 'button', title: 'Fill blank fields with answers given on earlier jobs for this exporter', onClick: () => { const n = applyMemory(state.profiles, job); suggestDerived(job); save(); render(); toast(n ? `Filled ${n} field(s) from earlier jobs` : 'Nothing new to fill'); } }, 'Fill from remembered answers') : null,
+        state.profiles[up(job.records.SB?.[0]?.iec)] ? h('button', { class: 'btn', type: 'button', title: 'Stop pre-filling this exporter\'s answers on new invoices', onClick: () => { forget(state.profiles, job.records.SB[0].iec); save(); render(); toast('Forgot the remembered answers for this exporter'); } }, 'Forget exporter answers') : null,
         h('button', { class: 'btn danger', type: 'button', onClick: () => removeEntry(entry) }, 'Remove'))),
     h('p', { class: 'lede' }, 'Check what was read. ', h('span', { class: 'src inv' }, 'invoice'), ' = printed on the invoice, ',
       h('span', { class: 'src sug' }, 'suggested'), ' = worked out (code from a name, rate from totals), ',
@@ -287,7 +316,7 @@ function buildPdf(entry) {
 async function downloadPdf(entry) {
   const doc = buildPdf(entry);
   const inv = entry.job.records.INVOICE?.[0]?.invoice_no;
-  const name = `Checklist ${entry.job.settings.jobNo || ''} ${inv ? inv.replace(/[^\w-]+/g, '-') : ''}`.trim().replace(/\s+/g, '_') + '.pdf';
+  const name = `Checklist ${entry.job.settings.jobNo || ''} ${inv ? inv.replace(/[^\w-]+/g, '-') : entry.fileName.replace(/\.pdf$/i, '')}`.trim().replace(/\s+/g, '_') + '.pdf';
   const r = await saveFile(name, doc.output('blob'), 'application/pdf');
   if (!r.saved && r.code !== 'declined') toast('Saving is not available here.');
 }
@@ -319,6 +348,8 @@ function schedulePreview(entry) {
 }
 
 const changed = debounce(() => {
+  const entry0 = current();
+  if (entry0) learn(state.profiles, entry0.job);
   save();
   liveCalcs.forEach(fn => fn());
   const entry = current();

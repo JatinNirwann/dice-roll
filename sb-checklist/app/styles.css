@@ -221,6 +221,7 @@ table.edit .field.cell .msg { font-size: 0.72rem; max-width: 220px; }
 .src.sug { background: var(--warn-soft); color: var(--warn); }
 .src.missing { background: var(--bad-soft); color: var(--bad); }
 .src.ent { background: var(--stamp-soft); color: var(--stamp); }
+.src.rem { background: var(--stamp-soft); color: var(--stamp); border: 1px dashed var(--stamp); }
 .field label .src { font-family: var(--font-body); }
 .preview-pages { display: flex; flex-direction: column; gap: var(--s3); }
 .preview-pages canvas { border: 1px solid var(--rule); border-radius: 4px; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }

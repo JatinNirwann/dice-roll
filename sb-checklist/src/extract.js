@@ -88,7 +88,11 @@ function blockAfter(lines, re, { maxLines = 6, sameLine = true } = {}) {
     const k = line.runs.findIndex(r => re.test(r.str));
     if (k < 0) continue;
     const label = line.runs[k];
-    const labels = line.runs.filter(r => r === label || isLabel(r.str));
+    // Column headings can sit on this line or on the line just above (a value under
+    // "Exporter's Ref." can share a line with the "Invoice no" label).
+    const overlaps = (a, b) => !(a.x2 < b.x || a.x > b.x2);
+    const above = i > 0 && lines[i - 1].page === line.page ? lines[i - 1].runs.filter(r => isLabel(r.str) && !overlaps(r, label)) : [];
+    const labels = [...line.runs.filter(r => r === label || isLabel(r.str)), ...above];
     const ours = (r) => labels.reduce((best, l) => (Math.abs(centre(l) - centre(r)) < Math.abs(centre(best) - centre(r)) ? l : best), label) === label
       && r.x2 > label.x - Math.max(40, (label.x2 - label.x));
     const out = [];
@@ -229,9 +233,19 @@ export function extractInvoice(pdf) {
   const cofd = one(LABELS.countryOfFinal);
   set(shipment, 'countryOfFinalDestination', countryCode(cofd) || null, 'shipment.countryOfFinalDestination', 'suggested');
   if (!shipment.finalDestination && shipment.dischargePort) { shipment.finalDestination = { ...shipment.dischargePort }; prov['shipment.finalDestination.name'] = 'suggested'; }
+  // CHAs declare the discharge port as the port of final destination when the goods end in
+  // the same country (a city such as "DUBAI UAE" is not a port code).
+  const fd = shipment.finalDestination, dp = shipment.dischargePort;
+  if (fd && dp?.code && (!fd.code || (fd.country && fd.country === dp.country))) {
+    fd.code = dp.code;
+    fd.country ||= dp.country;
+    prov['shipment.finalDestination.code'] = 'suggested';
+  }
 
-  const pk = flat.match(/TOTAL\s*(?:NO\.?\s*OF\s*)?(BOX(?:ES)?|CARTONS?|CTNS?|PKGS?|PACKAGES|BALES|BAGS|PALLETS|CASES|DRUMS|ROLLS|CRATES)\.?\s*[:\-–.]*\s*(\d[\d,]*)/i)
-    || flat.match(/\b(\d[\d,]*)\s*(CARTONS|CTNS|BOXES|PACKAGES|PKGS|BALES|BAGS|PALLETS|CASES|DRUMS|CRATES)\b/i);
+  const KINDS = 'BOX(?:ES)?|CARTONS?|CTNS?|PKGS?|PKTS?|PACKAGES|BALES|BAGS|PALLETS|CASES|DRUMS|ROLLS|CRATES';
+  const pk = flat.match(new RegExp(`TOTAL\\s*(?:NO\\.?\\s*OF\\s*)?(${KINDS})\\.?\\s*[:\\-–.]*\\s*(\\d[\\d,]*)`, 'i'))
+    || flat.match(new RegExp(`\\b(?:NO\\.?\\s*OF\\s*)?(${KINDS})\\.?\\s*(?:NO\\.?)?\\s*[:\\-–.]*\\s*(\\d[\\d,]*)\\b(?![\\d,]|\\s*(?:TO|-)\\s*\\d)`, 'i'))
+    || flat.match(/\b(\d[\d,]*)\s*(CARTONS|CTNS|BOXES|PACKAGES|PKGS|PKTS|BALES|BAGS|PALLETS|CASES|DRUMS|CRATES)\b/i);
   if (pk) {
     const [count, kind] = /^\d/.test(pk[1]) ? [pk[1], pk[2]] : [pk[2], pk[1]];
     set(shipment, 'packages', plain(count), 'shipment.packages');
@@ -240,6 +254,7 @@ export function extractInvoice(pdf) {
   const itemArea = lines.slice(Math.max(0, lines.findIndex(l => /DESCRIPTION/i.test(l.text)))).map(l => l.text).join('\n');
   const pn = itemArea.match(/\b(\d{1,5})\s*TO\s*(\d{1,5})\b/i);
   set(shipment, 'packageNumbers', pn ? `${pn[1]} TO ${pn[2]}` : null, 'shipment.packageNumbers');
+  if (!shipment.packages && pn && Number(pn[2]) >= Number(pn[1])) set(shipment, 'packages', String(Number(pn[2]) - Number(pn[1]) + 1), 'shipment.packages', 'suggested');
   const wt = (re) => {
     const m = flat.match(re);
     return m ? { value: plain(m[1]), unit: m[2] ? uqcOf(m[2]) || 'KGS' : null } : null;
@@ -281,7 +296,10 @@ export function extractInvoice(pdf) {
     if (!hit) continue;
     itemLines.add(i);
     // description: words before the quantity on this line, else nearby text lines above/below
-    const before = clean(textNoRanges.slice(0, hit.q.index).replace(/[$€£₹]|\b(USD|INR|EUR|GBP)\b/g, '').replace(/^\s*\d{1,3}[.)]?\s+(?=[A-Za-z])/, ''));
+    // Words before the quantity, from the original text (keeps "100% COTTON").
+    const before = clean(l.text.slice(0, hit.q.index)
+      .replace(/\b\d{1,5}\s*(?:TO|-)\s*\d{1,5}\b/gi, ' ').replace(/\b\d{8}\b/g, ' ')
+      .replace(/[$€£₹]|\b(USD|INR|EUR|GBP)\b/g, '').replace(/^\s*\d{1,3}[.)]?\s+(?=[A-Za-z0-9])/, ''));
     const descLines = [];
     if (/[A-Za-z]{3,}/.test(before) && !isLabel(before)) descLines.push(before);
     for (let j = i - 1; j > headerIdx && j >= i - 3 && !itemLines.has(j); j--) {
