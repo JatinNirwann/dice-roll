@@ -11,6 +11,7 @@ import { sanitize, toYmd, round, fc, add } from './format.js';
 import { COUNTRIES, GST_STATES, portName } from './lookups.js';
 import { checklistModel } from './checklist-pdf.js';
 import { GLOSSARY } from './choices.js';
+import { RATE_SOURCES } from './rates.js';
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const up = (v) => String(v ?? '').trim().toUpperCase();
@@ -102,8 +103,10 @@ export function chaChecklistModel(job, { now = new Date() } = {}) {
     const scheme = String(it.scheme_code || '').trim();
     const unit = up(it.unit_of_measurement);
     const lut = up(it.igst_payment_status) === 'LUT';
-    const dbkRate = !blank(ex.dbkPercent) ? plain(ex.dbkPercent)
-      : !blank(ex.dbkRate) ? `${plain(ex.dbkRate)} ${unit} 1` : '';
+    // the rate that decides the amount, as the CB's checklist prints it: the % of FOB, or the
+    // per-unit cap ("143.8 PRS 1") when the cap is lower
+    const capRate = !blank(ex.dbkRate) ? `${plain(ex.dbkRate)} ${unit} 1` : '';
+    const dbkRate = !blank(ex.dbkPercent) && !row.dbkCapped ? plain(ex.dbkPercent) : capRate || plain(ex.dbkPercent);
     const wantsDbk = dbk || ['19', '60'].includes(scheme.padStart(2, '0'));
     return {
       sl: String(it.item_sr_no ?? ''),
@@ -213,6 +216,7 @@ export function chaChecklistModel(job, { now = new Date() } = {}) {
     fields: notes.toConfirm,
     checks: notes.checks,
     glossary: GLOSSARY,
+    sources: calc.items.some(r => r.dbkInr || r.rodtepInr) || notes.toConfirm.some(r => /DrawBack|ROSCTL/.test(r.label)) ? Object.values(RATE_SOURCES) : [],
   };
 }
 
@@ -480,7 +484,7 @@ export function renderChaChecklistPdf(jsPDF, job, { now = new Date() } = {}) {
  * what the codes printed on the checklist mean.
  */
 function drawNotes(doc, m, { text, wrap, rule, width }) {
-  if (!m.fields.length && !m.checks.length && !m.glossary.length) return;
+  if (!m.fields.length && !m.checks.length && !m.glossary.length && !m.sources.length) return;
   const TOP_NOTES = 76;
   let y = TOP_NOTES;
   const newPage = () => { doc.addPage('letter', 'portrait'); y = TOP_NOTES; };
@@ -549,6 +553,16 @@ function drawNotes(doc, m, { text, wrap, rule, width }) {
       text(c.severity === 'error' ? 'Error' : 'Check', 12, y, 9, { bold: true });
       body.forEach((l, i) => text(l, 168, y + i * 11, 9));
       y += body.length * 11 + 3;
+    }
+  }
+
+  if (m.sources.length) {
+    heading('Where the rates come from');
+    for (const src of m.sources) {
+      const body = wrap(src, 576, 8.5);
+      need(body.length * 10 + 2);
+      body.forEach((l, i) => text(l, 12, y + i * 10, 8.5));
+      y += body.length * 10 + 2;
     }
   }
 

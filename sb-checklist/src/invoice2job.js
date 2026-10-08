@@ -5,6 +5,7 @@
 
 import { emptyJob } from './job.js';
 import { STANDARD_CURRENCIES, portName } from './lookups.js';
+import { suggestedDrawback, drawbackEntry, rosctlFor, rodtepFor, sameUnit, ROSCTL_SCHEMES } from './rates.js';
 import { applyMemory } from './memory.js';
 import { mul, div, cmp, round } from './format.js';
 
@@ -159,6 +160,7 @@ export function invoiceToJob(data, { jobNo = '', jobDate, cbName = '', filerId =
 }
 
 const blankV = (v) => v === undefined || v === null || String(v).trim() === '';
+const up = (v) => String(v ?? '').trim().toUpperCase();
 
 /**
  * Present market value suggested the way CHAs fill it: the unit price in INR
@@ -205,6 +207,7 @@ export function prepareImportedJob(job, settings = {}, profiles = {}) {
     if (settings.defaultEndUse && blankV(it.end_use)) { it.end_use = String(settings.defaultEndUse).toUpperCase(); prov[`ITEM.${n}.end_use`] = 'entered'; }
   });
   suggestDefaults(job);
+  suggestRates(job);
   return suggestDerived(job);
 }
 
@@ -235,5 +238,75 @@ export function suggestDefaults(job) {
     if (blankV(it.igst_amount) && blankV(it.taxable_value)) suggest(it, 'igst_payment_status', 'LUT', `ITEM.${n}.igst_payment_status`);
   });
   if ((job.records.ITEM || []).some(it => String(it.reward_item).toUpperCase() === 'Y')) suggest(sb, 'marks_and_numbers', REWARD_MARKS, 'SB.marks_and_numbers');
+  return job;
+}
+
+const keyOf = (r) => `${Number(r.invoice_sr_no)}/${Number(r.item_sr_no)}`;
+
+/**
+ * Benefit rates from the official schedules (see rates.js), as suggestions for the CHA to
+ * confirm: the drawback line for the item's HSN and description, its rate and per-unit cap;
+ * RoSCTL for schemes 60/61/64/65; RoDTEP (Appendix 4R) when a reward is claimed on other goods.
+ * A value typed in or remembered is never replaced; a suggestion is redone when what it was
+ * worked out from changes (HSN, description, scheme, drawback serial).
+ */
+export function suggestRates(job) {
+  const prov = ((job.extra ||= {}).provenance ||= {});
+  const extras = (job.extra.items ||= {});
+  const free = (key, value) => blankV(value) || prov[key] === 'suggested';
+  const notes = [];
+  (job.records.ITEM || []).forEach((it, n) => {
+    const k = keyOf(it);
+    const x = (extras[k] ||= {});
+    const xKey = (f) => `extra.items.${k}.${f}`;
+    const setX = (f, v) => {
+      if (!free(xKey(f), x[f])) return;
+      if (blankV(v)) { if (prov[xKey(f)] === 'suggested') { delete x[f]; delete prov[xKey(f)]; } return; }
+      x[f] = String(v); prov[xKey(f)] = 'suggested';
+    };
+    const hsn = String(it.ritc_code || '').trim();
+    const scheme = String(it.scheme_code || '').trim().padStart(2, '0');
+    const uqc = it.unit_of_measurement;
+    const rows = (job.records.DBK ||= []);
+    let dbk = rows.find(d => keyOf(d) === k);
+    const serialKey = `DBK.${k}.dbk_serial_no`;
+    const wantsDbk = blankV(it.scheme_code) || ['19', '60', '61', '62', '63', '64', '65', '40', '41', '43', '44', '47', '49', '71', '73', '74', '79', '80', '81'].includes(scheme);
+
+    // drawback line
+    if (wantsDbk && /^\d{8}$/.test(hsn) && free(serialKey, dbk?.dbk_serial_no)) {
+      const pick = suggestedDrawback(hsn, [it.description_1, it.description_2, it.description_3].join(' '));
+      if (pick) {
+        if (!dbk) { dbk = { invoice_sr_no: it.invoice_sr_no, item_sr_no: it.item_sr_no }; rows.push(dbk); }
+        dbk.dbk_serial_no = pick.serial;
+        if (blankV(dbk.dbk_quantity)) dbk.dbk_quantity = it.quantity || '';
+        prov[serialKey] = 'suggested';
+      } else if (dbk && prov[serialKey] === 'suggested') {
+        delete dbk.dbk_serial_no; delete prov[serialKey];
+      }
+    }
+    const entry = dbk?.dbk_serial_no ? drawbackEntry(String(dbk.dbk_serial_no).replace(/[A-Z]+$/i, '')) : null;
+    if (entry && !entry.special) {
+      setX('dbkPercent', entry.percent);
+      const capFits = entry.cap && sameUnit(entry.unit, uqc);
+      setX('dbkRate', capFits ? entry.cap : '');
+      if (entry.cap && !capFits) notes.push(`Item ${it.item_sr_no}: the drawback cap of INR ${entry.cap} per ${entry.unit} is not applied because the quantity is in ${up(uqc) || 'another unit'}; check the drawback amount.`);
+    }
+
+    // RoSCTL (apparel and made-ups) or RoDTEP
+    const rs = ROSCTL_SCHEMES.has(scheme) && entry ? rosctlFor(entry.item) : null;
+    const fits = rs && sameUnit(rs.unit, uqc);
+    setX('rosctlState', rs?.state); setX('rosctlStateCap', fits ? rs.stateCap : '');
+    setX('rosctlCentral', rs?.central); setX('rosctlCentralCap', fits ? rs.centralCap : '');
+    const chapter = hsn.slice(0, 2);
+    const rd = !rs && up(it.reward_item) === 'Y' && !ROSCTL_SCHEMES.has(scheme) && !['61', '62', '63'].includes(chapter) ? rodtepFor(hsn) : null;
+    if (rd?.fixed) {
+      setX('rodtepPercent', ''); setX('rodtepRate', sameUnit(rd.uqc, uqc) ? rd.fixed : '');
+    } else {
+      setX('rodtepPercent', rd?.percent);
+      setX('rodtepRate', rd?.cap && sameUnit(rd.uqc, uqc) ? rd.cap : '');
+    }
+  });
+  const inv = ((job.extra.invoice ||= {}).notes ||= []);
+  for (const m of notes) if (!inv.includes(m)) inv.push(m);
   return job;
 }

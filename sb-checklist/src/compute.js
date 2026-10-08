@@ -3,7 +3,8 @@
 // ICES computes the official figures; these are for the CB and exporter to cross-check.
 //
 // Checklist-only inputs live in job.extra.items["<invoice sr>/<item sr>"]:
-//   { igstRate, dbkPercent, dbkRate, rodtepPercent, rodtepRate }   (rates per unit are INR caps)
+//   { igstRate, dbkPercent, dbkRate, rodtepPercent, rodtepRate,       (rates per unit are INR caps)
+//     rosctlState, rosctlStateCap, rosctlCentral, rosctlCentralCap }  (RoSCTL: two parts, each capped)
 
 import { mul, add, sub, div, round, percentOf, cmp } from './format.js';
 
@@ -120,7 +121,21 @@ export function computeJob(job) {
     row.igstExpected = row.igstRate && taxable ? percentOf(2, taxable, row.igstRate) : null;
     const dbkQty = (job.records?.DBK || []).find(d => `${Number(d.invoice_sr_no)}/${Number(d.item_sr_no)}` === row.key)?.dbk_quantity;
     row.dbkInr = benefit(row.fobInr, dbkQty || row.record.quantity, x.dbkPercent, x.dbkRate);
-    row.rodtepInr = benefit(row.fobInr, row.record.quantity, x.rodtepPercent, x.rodtepRate);
+    // what the cap changed: the % of FOB alone, to show when a per-unit cap is what applies
+    row.dbkUncapped = !blank(x.dbkPercent) && row.fobInr ? percentOf(2, row.fobInr, num(x.dbkPercent)) : null;
+    row.dbkCapped = Boolean(row.dbkInr && row.dbkUncapped && cmp(row.dbkInr, row.dbkUncapped) < 0);
+    const q = row.record.quantity;
+    if (!blank(x.rosctlState) || !blank(x.rosctlCentral)) {
+      // RoSCTL: the State and the Central part each at its rate, up to its own cap, then added
+      const st = benefit(row.fobInr, q, x.rosctlState, x.rosctlStateCap);
+      const ce = benefit(row.fobInr, q, x.rosctlCentral, x.rosctlCentralCap);
+      row.rodtepInr = st || ce ? add(2, st || '0', ce || '0') : null;
+      row.rodtepUncapped = row.fobInr ? percentOf(2, row.fobInr, add(4, num(x.rosctlState) || '0', num(x.rosctlCentral) || '0')) : null;
+    } else {
+      row.rodtepInr = benefit(row.fobInr, q, x.rodtepPercent, x.rodtepRate);
+      row.rodtepUncapped = !blank(x.rodtepPercent) && row.fobInr ? percentOf(2, row.fobInr, num(x.rodtepPercent)) : null;
+    }
+    row.rodtepCapped = Boolean(row.rodtepInr && row.rodtepUncapped && cmp(row.rodtepInr, row.rodtepUncapped) < 0);
   }
   for (const inv of invoices) {
     const sum = (k) => (inv.items.some(i => i[k]) ? add(2, ...inv.items.map(i => i[k] || '0')) : null);

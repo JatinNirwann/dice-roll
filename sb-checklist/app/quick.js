@@ -7,7 +7,8 @@ import * as pdfWorker from 'pdfjs-dist/legacy/build/pdf.worker.mjs';
 import { jsPDF } from 'jspdf';
 import { readPdf } from '../src/pdftext.js';
 import { extractInvoice } from '../src/extract.js';
-import { invoiceToJob, prepareImportedJob, suggestDerived } from '../src/invoice2job.js';
+import { invoiceToJob, prepareImportedJob, suggestDerived, suggestRates } from '../src/invoice2job.js';
+import { drawbackOptions, ROSCTL_SCHEMES } from '../src/rates.js';
 import { learn, applyMemory, forget } from '../src/memory.js';
 import { checklistModel } from '../src/checklist-pdf.js';
 import { renderChaChecklistPdf } from '../src/checklist-cha.js';
@@ -127,7 +128,7 @@ function input(job, rec, field, key, opts = {}) {
     const meaningEl = h('div', { class: 'hint' });
     const showMeaning = () => { meaningEl.textContent = meaningOf(suggest, rec[field]) || (opts.hint || ''); };
     el = h('input', { id, type: 'text', value, list: listId, class: 'code', autocomplete: 'off', spellcheck: 'false',
-      onInput: (e) => { onChange(e); showMeaning(); } });
+      onInput: (e) => { onChange(e); showMeaning(); }, onChange: opts.commit || null });
     showMeaning();
     refresh();
     refreshers.set(key, () => { el.value = rec[field] ?? ''; refresh(); showMeaning(); });
@@ -139,7 +140,7 @@ function input(job, rec, field, key, opts = {}) {
     if (value && !opts.options.some(a => a.code === value)) el.append(h('option', { value }, value));
     el.value = value;
   } else {
-    el = h('input', { id, type: opts.type || 'text', value, class: opts.code ? 'code' : null, inputmode: opts.num ? 'decimal' : null, autocomplete: 'off', spellcheck: 'false', onInput: onChange, placeholder: opts.placeholder || null });
+    el = h('input', { id, type: opts.type || 'text', value, class: opts.code ? 'code' : null, inputmode: opts.num ? 'decimal' : null, autocomplete: 'off', spellcheck: 'false', onInput: onChange, onChange: opts.commit || null, placeholder: opts.placeholder || null });
   }
   refresh();
   refreshers.set(key, () => { el.value = rec[field] ?? ''; refresh(); });
@@ -181,11 +182,11 @@ const GROUPS = [
 ];
 
 const ITEM_FIELDS = [
-  { id: 'description_1', label: 'Description', wide: true }, { id: 'ritc_code', label: 'RITC (8 digits)', code: true },
-  { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit', code: true, sync: 'unit_of_rate', hint: 'PCS, PRS, KGS...' },
-  { id: 'unit_price', label: 'Unit Price', num: true, derives: true }, { id: 'scheme_code', label: 'Scheme', code: true, suggest: OPTIONS.scheme },
+  { id: 'description_1', label: 'Description', wide: true, rates: true }, { id: 'ritc_code', label: 'RITC (8 digits)', code: true, rates: true },
+  { id: 'quantity', label: 'Quantity', num: true }, { id: 'unit_of_measurement', label: 'Unit', code: true, sync: 'unit_of_rate', hint: 'PCS, PRS, KGS...', rates: true },
+  { id: 'unit_price', label: 'Unit Price', num: true, derives: true }, { id: 'scheme_code', label: 'Scheme', code: true, suggest: OPTIONS.scheme, rates: true },
   { id: 'end_use', label: 'End use', code: true, suggest: OPTIONS.endUse }, { id: 'pmv', label: 'PMV(INR)', num: true },
-  { id: 'reward_item', label: 'REWARD ITEM', options: OPTIONS.rewardItem }, { id: 'igst_payment_status', label: 'IGST Payment', options: OPTIONS.igstPayment, rerender: true },
+  { id: 'reward_item', label: 'REWARD ITEM', options: OPTIONS.rewardItem, rates: true }, { id: 'igst_payment_status', label: 'IGST Payment', options: OPTIONS.igstPayment, rerender: true },
   // under LUT the checklist prints 0.00 for both, so they are not asked for
   { id: 'taxable_value', label: 'Taxable Value (INR)', num: true, igstOnly: true }, { id: 'igst_amount', label: 'IGST Amount (INR)', num: true, igstOnly: true },
 ];
@@ -201,19 +202,32 @@ function itemCard(job, it, n) {
   } };
   const lut = up(it.igst_payment_status) === 'LUT';
   const xInput = (key, label, hint) => input(job, extra, key, `extra.items.${k}.${key}`, { label, num: true, hint });
+  const rosctl = ROSCTL_SCHEMES.has(String(it.scheme_code || '').trim().padStart(2, '0'));
+  // drawback schedule lines for this HSN, each with what it covers and its rate
+  const lines = () => drawbackOptions(it.ritc_code, [it.description_1, it.description_2, it.description_3].join(' ')).slice(0, 8)
+    .map(o => ({ code: o.serial, meaning: `${o.text} · ${o.rate}${o.cap ? `, max INR ${o.cap}/${o.unit}` : ''}` }));
+  // a field the rates depend on was changed and left: redo the suggested rates
+  const ratesChanged = () => { suggestRates(job); suggestDerived(job); save(); queueMicrotask(render); };
   const calc = h('div', { class: 'calc' });
   liveCalcs.push(() => {
     const c = computeJob(job).items.find(i => i.key === k);
-    calc.replaceChildren(...[['Value', c?.valueFc], ['FOB (INR)', c?.fobInr], ['IGST at rate', c?.igstExpected], ['Drawback est.', c?.dbkInr], ['RoDTEP est.', c?.rodtepInr]]
+    calc.replaceChildren(...[['Value', c?.valueFc], ['FOB (INR)', c?.fobInr], ['IGST at rate', c?.igstExpected], ['DBK Val', c?.dbkInr], ['ROSCTL', c?.rodtepInr]]
       .filter(([, v]) => v).map(([l, v]) => h('span', {}, `${l} `, h('b', {}, inr(v)))));
   });
   return h('div', { class: 'record' },
     h('div', { class: 'record-head' }, h('h3', {}, `Item ${it.item_sr_no}`)), calc,
     h('div', { class: 'grid' },
-      ITEM_FIELDS.filter(d => !(d.igstOnly && lut)).map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, { ...d, onChange: d.sync ? (v) => { it[d.sync] = v; } : d.rerender ? () => queueMicrotask(render) : null })),
-      input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'DrawBack serial no.', code: true, hint: 'e.g. 640402B' }),
+      ITEM_FIELDS.filter(d => !(d.igstOnly && lut)).map(d => input(job, it, d.id, `ITEM.${n}.${d.id}`, {
+        ...d,
+        onChange: d.sync ? (v) => { it[d.sync] = v; } : d.rerender ? () => queueMicrotask(render) : d.rates && d.options ? ratesChanged : null,
+        commit: d.rates ? ratesChanged : null,
+      })),
+      input(job, dbkProxy, 'dbk_serial_no', `DBK.${k}.dbk_serial_no`, { label: 'DrawBack serial no.', code: true, suggest: lines, hint: 'Drawback schedule line + B, e.g. 62040301B', commit: ratesChanged }),
       xInput('dbkPercent', 'DrawBack rate (% of FOB)'), xInput('dbkRate', 'DrawBack cap (INR per unit)'),
-      xInput('rodtepPercent', 'ROSCTL rate (% of FOB)', 'RoSCTL for scheme 60, else RoDTEP'), xInput('rodtepRate', 'ROSCTL cap (INR per unit)'),
+      ...(rosctl
+        ? [xInput('rosctlState', 'ROSCTL State %', 'RoSCTL schedule 1'), xInput('rosctlStateCap', 'State cap (INR per unit)'),
+          xInput('rosctlCentral', 'ROSCTL Central %', 'RoSCTL schedule 2'), xInput('rosctlCentralCap', 'Central cap (INR per unit)')]
+        : [xInput('rodtepPercent', 'RoDTEP rate (% of FOB)', 'Appendix 4R; shown as ROSCTL on the checklist'), xInput('rodtepRate', 'RoDTEP cap (INR per unit)')]),
       lut ? null : xInput('igstRate', 'IGST rate %')));
 }
 

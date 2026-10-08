@@ -146,7 +146,12 @@ test('to-fill page: only checklist fields, coded ones with their options and mea
   assert.deepEqual([by('Nature of Cargo').status, by('Nature of Cargo').value], ['confirm', 'C']);
   assert.equal(by('Nature of Cargo').options, OPTIONS.natureOfCargo);
   assert.deepEqual([by('All items: Scheme').value, by('All items: IGST Payment').value], ['60', 'LUT']);
-  assert.ok(by('All items: ROSCTL (rate)')); // RoSCTL rate needed for scheme 60
+  // "tops" matches no drawback line by itself: its line and rates are left to choose
+  assert.deepEqual([by('Item 1: DrawBack (serial no.)').status, by('Item 1: ROSCTL (rate)').status], ['fill', 'fill']);
+  assert.ok(by('Item 1: DrawBack (serial no.)').options.some(o => o.code === '620601B'));
+  // trousers: the schedule line, its drawback rate and RoSCTL with their caps
+  assert.deepEqual([by('Item 2: DrawBack (serial no.)').value, by('Item 2: DrawBack (rate)').value, by('Item 2: ROSCTL (rate)').value],
+    ['62040301B', '3.0%, max INR 48.6 per pcs', 'State 3.60%, max INR 37.4 per pcs + Central 2.45%, max INR 25.5 per pcs']);
   assert.equal(by('IRN No').status, 'fill');
   assert.equal(by('EPT').value, 'NCPTI');
   assert.equal(meaningOf(OPTIONS.natureOfPayment, 'da'), OPTIONS.natureOfPayment.find(o => o.code === 'DA').meaning);

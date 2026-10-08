@@ -4,6 +4,7 @@
 // of the checklist PDF and the choices offered in the app, so both say the same thing.
 
 import { GST_STATES, COUNTRIES, portName } from './lookups.js';
+import { drawbackOptions, drawbackEntry } from './rates.js';
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const up = (v) => String(v ?? '').trim().toUpperCase();
@@ -79,6 +80,13 @@ export const DISTRICTS = {};
 
 /** Plain meanings of the abbreviations and codes printed on the checklist. */
 export const GLOSSARY = [];
+
+/** "3.0%, max INR 48.6 per PCS" */
+function rateText(rate, cap, unit) {
+  const r = blank(rate) || rate === '%' ? '' : String(rate);
+  const c = blank(cap) ? '' : `max INR ${cap} per ${String(unit || 'unit').toLowerCase().replace(/\.$/, '')}`;
+  return [r, c].filter(Boolean).join(', ') || 'rate not given';
+}
 
 /** Meaning of `code` among `options`, or ''. */
 export const meaningOf = (options, code) => options?.find(o => o.code === up(code))?.meaning || '';
@@ -157,18 +165,42 @@ export function checklistFields(job) {
     const dbk = (job.records.DBK || []).find(d => keyOf(d) === k);
     const scheme = String(it.scheme_code || '').trim().padStart(2, '0');
     const x = job.extra?.items?.[k] || {};
+    const xp = (f) => `extra.items.${k}.${f}`;
+    const desc = [it.description_1, it.description_2, it.description_3].join(' ');
     if (blank(it.scheme_code) || ['19', '60'].includes(scheme) || dbk) {
-      if (blank(dbk?.dbk_serial_no)) addItem('DrawBack (serial no.)', '', '', { note: 'Drawback schedule serial no. for this item, e.g. 620403B.' });
-      if (blank(x.dbkPercent) && blank(x.dbkRate)) addItem('DrawBack (rate)', '', '', { note: 'Rate from the drawback schedule: % of FOB and / or a cap in INR per unit.' });
+      // the schedule lines this item can fall under, each with what it covers and its rate
+      const lines = drawbackOptions(it.ritc_code, desc).slice(0, 6);
+      const serial = up(dbk?.dbk_serial_no);
+      if (serial && !lines.some(o => o.serial === serial)) {
+        const e = drawbackEntry(serial.replace(/[A-Z]+$/, ''));
+        if (e) lines.unshift({ ...e, serial });
+      }
+      addItem('DrawBack (serial no.)', serial, `DBK.${k}.dbk_serial_no`, {
+        options: lines.length ? lines.map(o => ({ code: o.serial, meaning: `${o.text} - ${rateText(o.rate, o.cap, o.unit)}` })) : null,
+        note: lines.length ? 'Drawback schedule line, with "B" for the normal rate.' : 'Drawback schedule serial no. for this item, e.g. 62040301B.',
+      });
+      const rateKey = !blank(x.dbkPercent) ? xp('dbkPercent') : xp('dbkRate');
+      addItem('DrawBack (rate)', blank(x.dbkPercent) && blank(x.dbkRate) ? '' : rateText(blank(x.dbkPercent) ? '' : `${x.dbkPercent}%`, x.dbkRate, it.unit_of_measurement), rateKey, {
+        note: blank(x.dbkPercent) && blank(x.dbkRate) ? 'Rate from the drawback schedule: % of FOB and / or a cap in INR per unit.' : 'From the drawback schedule line; the lower of the % and the cap applies.',
+      });
     }
     // the ROSCTL value under invoice details: RoSCTL for scheme 60, RoDTEP for other claims
-    if ((scheme === '60' || up(it.reward_item) === 'Y') && blank(x.rodtepPercent) && blank(x.rodtepRate)) {
-      addItem('ROSCTL (rate)', '', '', { note: scheme === '60' ? 'RoSCTL rate (% of FOB) for this item.' : 'RoDTEP rate for this item (% of FOB, and any cap in INR per unit).' });
+    const rosctl = !blank(x.rosctlState) || !blank(x.rosctlCentral);
+    if (rosctl) {
+      addItem('ROSCTL (rate)', `State ${rateText(`${x.rosctlState}%`, x.rosctlStateCap, it.unit_of_measurement)} + Central ${rateText(`${x.rosctlCentral}%`, x.rosctlCentralCap, it.unit_of_measurement)}`, xp('rosctlState'), {
+        note: 'RoSCTL schedules 1 (State) and 2 (Central); each part up to its own cap.',
+      });
+    } else if (!blank(x.rodtepPercent) || !blank(x.rodtepRate)) {
+      addItem('ROSCTL (rate)', `RoDTEP ${rateText(blank(x.rodtepPercent) ? '' : `${x.rodtepPercent}%`, x.rodtepRate, it.unit_of_measurement)}`, !blank(x.rodtepPercent) ? xp('rodtepPercent') : xp('rodtepRate'), {
+        note: 'RoDTEP rate from Appendix 4R for this HSN.',
+      });
+    } else if (scheme === '60' || up(it.reward_item) === 'Y') {
+      addItem('ROSCTL (rate)', '', '', { note: scheme === '60' ? 'RoSCTL rate (% of FOB) for this item.' : ['61', '62', '63'].includes(String(it.ritc_code || '').slice(0, 2)) ? 'Apparel and made-ups get RoSCTL (scheme 60), not RoDTEP.' : 'RoDTEP rate for this item; this HSN is not in Appendix 4R.' });
     }
   });
   const merged = new Map();
   for (const r of itemRows) {
-    const key = `${r.label}|${r.status}|${r.value}|${r.note}`;
+    const key = `${r.label}|${r.status}|${r.value}|${r.note}|${(r.options || []).map(o => o.code).join(',')}`;
     if (!merged.has(key)) merged.set(key, { ...r, items: [] });
     merged.get(key).items.push(r.sr);
   }

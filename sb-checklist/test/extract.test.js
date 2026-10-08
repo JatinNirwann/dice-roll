@@ -195,12 +195,13 @@ test('answers given for an exporter are remembered for the next invoice', async 
   assert.equal(next.extra.provenance['SB.exporter_class'], 'remembered');
   // a different HSN is not filled from memory, only suggested from its chapter (62: RoSCTL)
   assert.equal(next.extra.provenance['ITEM.1.scheme_code'], 'suggested');
-  assert.equal(next.records.DBK.some(d => d.item_sr_no === '2'), false);
+  // its drawback line comes from the schedule instead, as a suggestion
+  assert.equal(next.extra.provenance['DBK.1/2.dbk_serial_no'], 'suggested');
   // remembered answers no longer appear in the CHA's to-fill list
   const rows = checklistModel(next).toConfirm;
   const fill = rows.filter(r => r.status === 'fill').map(r => r.label);
   assert.ok(!fill.includes('Merchant/Manufacturer R/F'));
-  assert.ok(fill.includes('Item 2: DrawBack (serial no.)'));
+  assert.ok(rows.some(r => r.label === 'Item 2: DrawBack (serial no.)' && r.status === 'confirm' && r.value === '62040301B' && r.options.some(o => o.code === '62040301B' && /Dresses\/frocks, skirts.*3\.0%, max INR 48\.6 per piece/.test(o.meaning))));
   assert.ok(rows.some(r => r.label === 'Item 2: Scheme' && r.status === 'confirm' && r.value === '60'));
 });
 
