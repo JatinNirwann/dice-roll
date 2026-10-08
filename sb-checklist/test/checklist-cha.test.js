@@ -155,6 +155,9 @@ test('to-fill page: only checklist fields, coded ones with their options and mea
   assert.equal(by('IRN No').status, 'fill');
   assert.equal(by('EPT').value, 'NCPTI');
   assert.equal(meaningOf(OPTIONS.natureOfPayment, 'da'), OPTIONS.natureOfPayment.find(o => o.code === 'DA').meaning);
+  // district of origin: the customs list for the exporter's state (07 Delhi: 81 North East, 83 South)
+  assert.equal(by('DOO (district of origin)').options.length, 11);
+  assert.deepEqual(['81', '83'].map(c => meaningOf(by('DOO (district of origin)').options, c)), ['North East', 'South']);
 });
 
 test('to-fill page lists each option of a coded field with its meaning', async () => {

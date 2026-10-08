@@ -18,7 +18,7 @@ import RODTEP from './data/rodtep.json' with { type: 'json' };
 export const RATE_SOURCES = {
   drawback: 'Drawback: All Industry Rates, Notification 77/2023-Customs (N.T.) of 20.10.2023 (chapter 71 jewellery rates change often and are not filled in)',
   rosctl: 'RoSCTL: Ministry of Textiles notification of 08.03.2019, Schedules 1 and 2 (rates continued; scheme extended to 31.12.2026)',
-  rodtep: 'RoDTEP: DGFT Appendix 4R (DTA units) with changes up to Notification 15/2026-27 (w.e.f. 01.05.2026)',
+  rodtep: 'RoDTEP: DGFT Appendix 4R (DTA units) with changes up to Notification 15/2026-27 (w.e.f. 01.05.2026); the 50% cut of February 2026 was withdrawn by Notification 66/2025-26, and Notification 41/2026-27 continues these rates to 31.12.2026',
 };
 
 const up = (v) => String(v ?? '').trim().toUpperCase();

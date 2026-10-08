@@ -5,6 +5,7 @@
 
 import { GST_STATES, COUNTRIES, portName } from './lookups.js';
 import { drawbackOptions, drawbackEntry } from './rates.js';
+import DISTRICT_LIST from './data/districts.json' with { type: 'json' };
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';
 const up = (v) => String(v ?? '').trim().toUpperCase();
@@ -48,35 +49,60 @@ export const OPTIONS = {
     { code: 'AP', meaning: 'Advance payment: paid before shipment' },
     { code: 'NA', meaning: 'Not applicable (e.g. free samples, no payment)' },
   ],
+  // ICEGATE scheme code master ("Scheme code for various export promotion schemes"): the
+  // codes used on ordinary commercial exports. RoDTEP has no scheme code: it is claimed on the
+  // Single Window RDT row.
   scheme: [
-    { code: '00', meaning: 'Free shipping bill: no export benefit claimed' },
-    { code: '19', meaning: 'Drawback (DBK) claimed' },
-    { code: '60', meaning: 'Drawback and RoSCTL (apparel and made-ups)' },
-    { code: '99', meaning: 'NFEI: no foreign exchange involved (free supply)' },
+    { code: '00', meaning: 'Free shipping bill (paid in foreign exchange): no export benefit claimed' },
+    { code: '19', meaning: 'Drawback only, at the All Industry Rate' },
+    { code: '60', meaning: 'Drawback and RoSCTL: apparel and made-ups (chapters 61-63)' },
+    { code: '61', meaning: 'EPCG, drawback and RoSCTL (apparel and made-ups)' },
+    { code: '64', meaning: 'Drawback, Special Advance Authorisation (4.04A) and RoSCTL (lower rates, serial with D)' },
+    { code: '03', meaning: 'Advance Authorisation: export obligation, no drawback' },
+    { code: '41', meaning: 'Drawback and Advance Authorisation' },
+    { code: '43', meaning: 'Drawback and zero-duty EPCG export obligation' },
+    { code: '21', meaning: 'Export by an EOU / SEZ / EHTP / STP unit' },
+    { code: '98', meaning: 'Free shipping bill paid in Indian rupees' },
+    { code: '99', meaning: 'NFEI: no foreign exchange involved (free samples, gifts, replacements)' },
   ],
   rewardItem: [
-    { code: 'Y', meaning: 'Yes, RoDTEP / RoSCTL is claimed on this item' },
-    { code: 'N', meaning: 'No reward claimed' },
+    { code: 'Y', meaning: 'Reward availed on this item' },
+    { code: 'N', meaning: 'Reward not availed' },
   ],
+  // JNCH Public Notice 80/2017 (end-use codes, same list as for imports): the general ones
   endUse: [
-    { code: 'GNX200', meaning: 'Usual end use for ordinary commercial exports' },
+    { code: 'GNX100', meaning: 'For consumer use under commercial distribution: the buyer sells on, wholesale or retail' },
+    { code: 'GNX200', meaning: 'For commercial assembly or processing: the buyer makes things with it or uses it (actual user)' },
+    { code: 'GNX600', meaning: 'For repair or refurbishing (defective or second-hand goods)' },
+    { code: 'GNX650', meaning: 'For recycling or recovery' },
+    { code: 'GNX700', meaning: 'For public display or exhibition' },
+    { code: 'GNX810', meaning: 'For research and development (other than biomedical)' },
   ],
   igstPayment: [
     { code: 'LUT', meaning: 'Exported under LUT or bond: no IGST paid' },
     { code: 'P', meaning: 'IGST paid on export (refund claimed)' },
     { code: 'NA', meaning: 'Not applicable' },
   ],
+  // JNCH Public Notice 22/2020, Annexure A: export under a trade agreement, or not
   ept: [
-    { code: 'NCPTI', meaning: 'Usual code for ordinary commercial exports' },
+    { code: 'NCPTI', meaning: 'Preferential trade benefit not claimed at the importing country (no FTA certificate of origin)' },
+    { code: 'CECAMY', meaning: 'India-Malaysia CECA: the buyer claims the agreement duty rate' },
+    { code: 'CEPASEA', meaning: 'India-ASEAN agreement: the buyer claims the agreement duty rate' },
+    { code: 'CEPASG', meaning: 'India-Singapore CECA' },
+    { code: 'CEPAJP', meaning: 'India-Japan CEPA' },
+    { code: 'CEPAKR', meaning: 'India-Korea CEPA' },
+    { code: 'FTA0SA', meaning: 'SAFTA (South Asian Free Trade Area)' },
+    { code: 'PTAAPTA', meaning: 'Asia Pacific Trade Agreement (APTA)' },
   ],
   rdt: [
-    { code: 'RODTEPY', meaning: 'RoDTEP claimed on this item' },
+    { code: 'RODTEPY', meaning: 'RoDTEP claimed on this item (cannot be changed after the EGM)' },
     { code: 'RODTEPN', meaning: 'RoDTEP not claimed' },
   ],
 };
 
-/** District of origin (Single Window DOO) codes by GST state code, where known. */
-export const DISTRICTS = {};
+/** District of origin (Single Window DOO) codes by state code: the customs list of State and
+ * District codes (JNCH Public Notice 22/2020, Annexure A). */
+export const DISTRICTS = Object.fromEntries(Object.entries(DISTRICT_LIST).map(([state, list]) => [state, list.map(([code, name]) => ({ code, meaning: name }))]));
 
 /** Plain meanings of the abbreviations and codes printed on the checklist. */
 export const GLOSSARY = [];
@@ -216,8 +242,8 @@ export function checklistFields(job) {
   const sw = job.records.SW_INFO_TYPE || [];
   if (!sw.some(r => up(r.info_qualifier) === 'DOO' && !blank(r.info_code))) {
     add('Single Window', 'DOO (district of origin)', job.extra?.districtOfOrigin, 'extra.districtOfOrigin', {
-      options: DISTRICTS[state] || null,
-      note: 'District code where the goods were made or grown.',
+      options: DISTRICTS[state]?.length <= 16 ? DISTRICTS[state] : null,
+      note: DISTRICTS[state]?.length > 16 ? `District code where the goods were made or grown (${DISTRICTS[state].length} districts in this state; the app lists them).` : 'District code where the goods were made or grown.',
     });
   }
   if (!sw.length && items.length) {
