@@ -254,7 +254,7 @@ export function suggestRates(job) {
   const prov = ((job.extra ||= {}).provenance ||= {});
   const extras = (job.extra.items ||= {});
   const free = (key, value) => blankV(value) || prov[key] === 'suggested';
-  const notes = [];
+  const notes = [];   // redone on every run, so a note goes away once its cause does
   (job.records.ITEM || []).forEach((it, n) => {
     const k = keyOf(it);
     const x = (extras[k] ||= {});
@@ -270,7 +270,11 @@ export function suggestRates(job) {
     const rows = (job.records.DBK ||= []);
     let dbk = rows.find(d => keyOf(d) === k);
     const serialKey = `DBK.${k}.dbk_serial_no`;
-    const wantsDbk = blankV(it.scheme_code) || ['19', '60', '61', '62', '63', '64', '65', '40', '41', '43', '44', '47', '49', '71', '73', '74', '79', '80', '81'].includes(scheme);
+    const wantsDbk = blankV(it.scheme_code) || ['19', '60', '61', '40', '41', '43', '44', '47', '49', '71', '73', '74', '79', '80', '81'].includes(scheme);
+    // Special Advance Authorisation (4.04A): its own drawback table, serials ending in D and
+    // lower RoSCTL rates, which this tool does not have
+    const specialAA = ['62', '63', '64', '65'].includes(scheme);
+    if (specialAA) notes.push(`Item ${it.item_sr_no}: scheme ${scheme} is under Special Advance Authorisation; its drawback serial ends in D and the lower drawback and RoSCTL rates apply. Enter them from the schedule's Table and RoSCTL Schedules 3 and 4.`);
 
     // drawback line
     if (wantsDbk && /^\d{8}$/.test(hsn) && free(serialKey, dbk?.dbk_serial_no)) {
@@ -284,7 +288,7 @@ export function suggestRates(job) {
         delete dbk.dbk_serial_no; delete prov[serialKey];
       }
     }
-    const entry = dbk?.dbk_serial_no ? drawbackEntry(String(dbk.dbk_serial_no).replace(/[A-Z]+$/i, '')) : null;
+    const entry = dbk?.dbk_serial_no && !specialAA ? drawbackEntry(String(dbk.dbk_serial_no).replace(/[A-Z]+$/i, '')) : null;
     if (entry && !entry.special) {
       setX('dbkPercent', entry.percent);
       const capFits = entry.cap && sameUnit(entry.unit, uqc);
@@ -306,7 +310,6 @@ export function suggestRates(job) {
       setX('rodtepRate', rd?.cap && sameUnit(rd.uqc, uqc) ? rd.cap : '');
     }
   });
-  const inv = ((job.extra.invoice ||= {}).notes ||= []);
-  for (const m of notes) if (!inv.includes(m)) inv.push(m);
+  job.extra.rateNotes = notes;
   return job;
 }

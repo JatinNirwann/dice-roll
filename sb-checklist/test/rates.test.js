@@ -83,3 +83,18 @@ test('apparel: RoSCTL in two capped parts; typed values are kept; suggestions fo
   assert.equal(x.dbkRate, '32.0');           // cap of 62040401
   assert.equal(x.rosctlStateCap, rosctlFor('62040401').stateCap);
 });
+
+test('Special Advance Authorisation schemes get no ordinary rates, only a note', async () => {
+  const job = invoiceToJob(await read(refInvoice()), { jobNo: '9' });
+  job.records.ITEM[1].scheme_code = '64';
+  job.extra.provenance['ITEM.1.scheme_code'] = 'entered';
+  prepareImportedJob(job, { rates: { USD: '95.10' } }, {});
+  const x = job.extra.items['1/2'];
+  assert.deepEqual([x.dbkPercent, x.rosctlState], [undefined, undefined]);
+  assert.ok(job.extra.rateNotes.some(n => /Item 2: scheme 64 .*ends in D/.test(n)));
+  // back to scheme 60: rates come in and the note goes
+  job.records.ITEM[1].scheme_code = '60';
+  suggestRates(job);
+  assert.equal(job.extra.items['1/2'].rosctlState, '3.60');
+  assert.ok(!job.extra.rateNotes.some(n => /scheme 64/.test(n)));
+});

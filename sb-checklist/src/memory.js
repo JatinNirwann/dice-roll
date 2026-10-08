@@ -16,6 +16,7 @@ export const EXPORTER_FIELDS = [
 export const PRODUCT_FIELDS = [
   'ITEM.scheme_code', 'ITEM.end_use', 'ITEM.reward_item', 'ITEM.igst_payment_status', 'ITEM.unit_of_measurement',
   'DBK.dbk_serial_no', 'extra.dbkRate', 'extra.dbkPercent', 'extra.rodtepPercent', 'extra.rodtepRate', 'extra.igstRate',
+  'extra.rosctlState', 'extra.rosctlStateCap', 'extra.rosctlCentral', 'extra.rosctlCentralCap',
 ];
 
 const blank = (v) => v === undefined || v === null || String(v).trim() === '';

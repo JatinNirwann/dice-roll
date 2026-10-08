@@ -30,7 +30,7 @@ function checksOf(job, calc) {
     if (row.dbkCapped) out.push({ severity: 'warning', message: `Item ${sr}: DBK Val is ${money(row.dbkInr)} because the drawback cap per unit applies; at the rate alone it would be ${money(row.dbkUncapped)}.` });
     if (row.rodtepCapped) out.push({ severity: 'warning', message: `Item ${sr}: ROSCTL is ${money(row.rodtepInr)} with the per-unit caps of the schedule; at the rate alone (% of FOB) it would be ${money(row.rodtepUncapped)}.` });
   }
-  for (const n of job.extra?.invoice?.notes || []) out.push({ severity: 'warning', message: n });
+  for (const n of [...(job.extra?.rateNotes || []), ...(job.extra?.invoice?.notes || [])]) out.push({ severity: 'warning', message: n });
   const seen = new Set();
   return out.filter(i => (seen.has(i.message) ? false : seen.add(i.message)));
 }
