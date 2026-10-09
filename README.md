@@ -68,6 +68,9 @@ Pi's CUPS converts it for the printer.
   Printing, drivers and format conversion are all done by CUPS.
 - Modern printers are set up driverless (`ipp-usb`); older ones get a driver matched to the
   exact model from `printer-driver-all`.
+- Canon lasers that no open-source driver supports (e.g. the i-SENSYS / imageCLASS MF3010) get
+  Canon's own UFR II driver: the script downloads it from Canon, checks it against a pinned
+  checksum, and installs it. This needs a 64-bit system (64-bit Raspberry Pi OS or Ubuntu).
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
@@ -107,6 +110,9 @@ sudo lpadmin -p USB_Printer -E -v "<usb:// URI from lpinfo -v>" -m "<driver from
      -o printer-is-shared=true
 sudo lpadmin -d USB_Printer
 ```
+
+For Canon printers the script tries Canon's own driver first (see *How it works*). If that
+fails, it says why and links Canon's download page; on a 32-bit system there is no Canon driver.
 
 Some HP printers need HP's proprietary plugin (`hp-plugin`) or a firmware file loaded at
 power-on; see the HPLIP / foo2zjs documentation for your model.

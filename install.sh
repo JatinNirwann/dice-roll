@@ -25,6 +25,13 @@ PORT=9080
 OFFICE=0
 RESET_PRINTER=0
 
+# Canon's own Linux driver (UFR II / UFRII LT), for Canon lasers no open-source driver supports,
+# such as the i-SENSYS / imageCLASS MF3010. Downloaded from Canon only when such a printer is
+# found, and pinned by checksum so a changed or tampered file is never installed.
+CANON_UFR2_URL=https://gdlp01.c-wss.com/gds/0/0100009240/42/linux-UFRII-drv-v640-m17n-06.tar.gz
+CANON_UFR2_SHA256=edaf67d18c98f7e6e06defa33d7f35bd80c7312be64dd21a7a676a65d769f964
+CANON_UFR2_PAGE=https://asia.canon/en/support/0100924010
+
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 info() { printf '    %s\n' "$*"; }
 warn() { printf '\033[33m    ! %s\033[0m\n' "$*" >&2; }
@@ -54,7 +61,7 @@ install_packages() {
   fi
 
   # Required: the install stops if any of these cannot be installed.
-  apt-get install -y cups cups-filters ghostscript python3 python3-flask python3-waitress ||
+  apt-get install -y cups cups-filters ghostscript curl python3 python3-flask python3-waitress ||
     die "could not install the required packages (see the apt errors above)"
 
   # Nice to have: skipped quietly if this distro does not ship them.
@@ -154,6 +161,49 @@ pick_driver() {  # pick_driver <device-id> <make-and-model>
     END { flush(); if (bestname != "") print bestname }'
 }
 
+is_canon() {  # is_canon <device-id> <make-and-model>
+  [[ ${1,,} == *mfg:canon* || ${2,,} == canon* ]]
+}
+
+canon_driver_installed() {
+  dpkg-query -W -f='${Status}\n' 'cnrdrvcups-ufr2-*' 2>/dev/null | grep -q "install ok installed"
+}
+
+# Downloads Canon's UFR II driver from Canon and installs the package for this machine.
+# Returns non-zero, after saying why, if it cannot.
+install_canon_driver() {
+  local arch dir tmp ok=0
+  arch=$(dpkg --print-architecture)
+  case $arch in
+    arm64) dir=ARM64 ;;
+    amd64) dir=x64 ;;
+    *) warn "Canon's Linux driver only exists for 64-bit systems (arm64, amd64); this one is $arch."
+       warn "On a Raspberry Pi, install the 64-bit version of Raspberry Pi OS."
+       return 1 ;;
+  esac
+  info "Canon printers need Canon's own driver. Downloading it from Canon (about 50 MB)..."
+  tmp=$(mktemp -d)
+  chmod 755 "$tmp"   # apt reads the .deb as its unprivileged _apt user
+  if ! curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp/ufr2.tar.gz" "$CANON_UFR2_URL"; then
+    warn "Could not download Canon's driver from $CANON_UFR2_URL"
+  elif ! sha256sum -c --quiet <<<"$CANON_UFR2_SHA256  $tmp/ufr2.tar.gz" >/dev/null 2>&1; then
+    warn "Canon's download does not match the expected checksum, so it was not installed."
+  elif ! tar -xzf "$tmp/ufr2.tar.gz" -C "$tmp" --wildcards "*/$dir/Debian/*.deb"; then
+    warn "Could not unpack Canon's driver."
+  elif ! apt-get install -y "$(find "$tmp" -path "*/$dir/Debian/*.deb" -print -quit)"; then
+    warn "Could not install Canon's driver (see the apt errors above)."
+  else
+    ok=1
+  fi
+  rm -rf "$tmp"
+  if (( ! ok )); then
+    info "You can download it yourself from $CANON_UFR2_PAGE, install it, then re-run this script."
+    return 1
+  fi
+  wait_for_cups   # the driver package restarts CUPS
+  info "Installed Canon's driver."
+}
+
 add_queue() {  # add_queue <uri> <lpadmin driver args...>
   local uri=$1 err; shift
   # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue.
@@ -207,6 +257,9 @@ setup_printer() {
     [[ -n $uri ]] || continue
     info "Found: ${mm:-$uri}"
     ppd=$(pick_driver "$did" "$mm")
+    if [[ -z $ppd ]] && is_canon "$did" "$mm" && ! canon_driver_installed && install_canon_driver; then
+      ppd=$(pick_driver "$did" "$mm")
+    fi
     if [[ -z $ppd ]]; then
       warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
       continue
