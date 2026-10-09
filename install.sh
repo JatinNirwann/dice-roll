@@ -46,10 +46,16 @@ EOF
 install_packages() {
   say "Installing packages (CUPS, printer drivers, web server)"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update
+  # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
+  # fail even when the distribution's own lists, which have everything this needs, updated fine.
+  if ! apt-get update; then
+    warn "apt-get update reported errors (see above), usually from a third-party repository."
+    warn "Continuing: everything this installs comes from your distribution's own repositories."
+  fi
 
-  # Required: the install fails if any of these cannot be installed.
-  apt-get install -y cups cups-filters ghostscript python3 python3-flask python3-waitress
+  # Required: the install stops if any of these cannot be installed.
+  apt-get install -y cups cups-filters ghostscript python3 python3-flask python3-waitress ||
+    die "could not install the required packages (see the apt errors above)"
 
   # Nice to have: skipped quietly if this distro does not ship them.
   #   printer-driver-all  - drivers for HP, Epson, Brother, Samsung, Canon (Gutenprint), ...
@@ -224,11 +230,23 @@ share_printer() {
   say "Sharing the printer on your network"
   systemctl enable --now avahi-daemon 2>/dev/null ||
     warn "avahi-daemon is not running: devices will not find the printer by themselves (they can still add it by address)"
+  local have_queue=0 shared=0 _
+  lpstat -p "$QUEUE" >/dev/null 2>&1 && have_queue=1   # check now: CUPS restarts below
   cupsctl --share-printers
-  wait_for_cups   # CUPS reloads itself after the config change
-  if lpstat -p "$QUEUE" >/dev/null 2>&1; then
-    lpadmin -p "$QUEUE" -o printer-is-shared=true
-    info "'$QUEUE' is shared: anyone on your local network can print to it"
+  # CUPS restarts itself to apply that, a moment after cupsctl returns. Let it go down first,
+  # then retry: a command sent mid-restart fails.
+  sleep 2
+  wait_for_cups
+  if (( have_queue )); then
+    for _ in $(seq 1 10); do
+      if lpadmin -p "$QUEUE" -o printer-is-shared=true 2>/dev/null; then shared=1; break; fi
+      sleep 1
+    done
+    if (( shared )); then
+      info "'$QUEUE' is shared: anyone on your local network can print to it"
+    else
+      warn "Could not mark '$QUEUE' as shared. Run: sudo lpadmin -p $QUEUE -o printer-is-shared=true"
+    fi
   else
     info "Sharing is on; '$QUEUE' will be shared as soon as the printer is set up"
   fi
@@ -292,6 +310,16 @@ EOF
   fi
 }
 
+# The address other devices should use: the source address of the default route.
+# (`hostname -I` may list a Docker, Tailscale or VPN address first.)
+lan_ip() {
+  local ip=""
+  command -v ip >/dev/null &&
+    ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit }}')
+  [[ -n $ip ]] || ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  printf '%s' "$ip"
+}
+
 wait_for_web() {
   local _
   for _ in $(seq 1 20); do
@@ -338,7 +366,7 @@ main() {
 
   say "Done"
   local ip host
-  ip=$(hostname -I 2>/dev/null | awk '{print $1}'); host="$(hostname).local"
+  ip=$(lan_ip); host="$(hostname).local"
   if wait_for_web; then
     info "Upload & print page - open from any PC or phone on your network:"
     [[ -n $ip ]] && info "    http://$ip:$PORT"

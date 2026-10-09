@@ -85,6 +85,11 @@ internet. To switch off direct printing and keep only the web page:
 
 ## Troubleshooting
 
+**`apt-get update` shows errors (e.g. `402 Payment Required`, `is no longer signed`).** These
+come from a third-party repository you added for something else. The installer warns and
+carries on, because everything it needs comes from your distribution. To clean up the warning,
+find the source with `grep -rl <host> /etc/apt/sources.list.d/` and fix or remove it.
+
 **The page says "No printer".** Check the printer is plugged in and switched on, then run
 `sudo bash install.sh --reset-printer`. If it still fails, see what the Pi sees:
 
