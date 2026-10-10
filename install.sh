@@ -17,6 +17,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
+VERSION=2026-10-10
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -51,7 +52,7 @@ EOF
 
 # ---------------------------------------------------------------- 1. packages
 install_packages() {
-  say "Installing packages (CUPS, printer drivers, web server)"
+  say "Installing packages (CUPS, printer drivers, web server)  [installer $VERSION]"
   export DEBIAN_FRONTEND=noninteractive
   # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
   # fail even when the distribution's own lists, which have everything this needs, updated fine.
@@ -98,10 +99,11 @@ wait_for_cups() {
   die "CUPS did not start - check: systemctl status cups"
 }
 
-# Prints "uri<TAB>device-id<TAB>make-and-model" for each USB printer CUPS can see.
+# Prints "uri US device-id US make-and-model" (US = \x1f) for each USB printer CUPS can see.
+# Not tabs: `read` merges repeated tabs, which would shift an empty device-id.
 usb_devices() {
   lpinfo -l -v --include-schemes usb 2>/dev/null | awk '
-    function flush() { if (uri ~ /^usb:\/\//) printf "%s\t%s\t%s\n", uri, did, mm; uri = did = mm = "" }
+    function flush() { if (uri ~ /^usb:\/\//) printf "%s\037%s\037%s\n", uri, did, mm; uri = did = mm = "" }
     /^Device:/                  { flush(); sub(/^Device: uri = /, ""); uri = $0 }
     /^[ \t]+make-and-model = /  { sub(/^[ \t]+make-and-model = /, ""); mm = $0 }
     /^[ \t]+device-id = /       { sub(/^[ \t]+device-id = /, ""); did = $0 }
@@ -204,6 +206,23 @@ install_canon_driver() {
   info "Installed Canon's driver."
 }
 
+# Prints what the printer reported and which installed drivers mention it, so a failed run's
+# output is enough to see why. explain_no_driver <device-id> <make-and-model>
+explain_no_driver() {
+  local model line hits
+  model=$(sed -n 's/.*MDL:\([^;]*\).*/\1/p' <<<"$1"); model=${model:-${2##* }}
+  info "  Printer reports: ${1:-<no device id>}  /  ${2:-<no name>}"
+  info "  System:          $(dpkg --print-architecture)"
+  if is_canon "$1" "$2"; then
+    line=$(dpkg-query -W -f='${Status} ${Package} ${Version}\n' 'cnrdrvcups-ufr2-*' 2>/dev/null |
+           awk '/^install ok installed/ { print $4, $5; exit }')
+    info "  Canon driver:    ${line:-not installed}"
+  fi
+  hits=$(lpinfo -m 2>/dev/null | grep -iF -- "$model" | head -n 5 || true)
+  info "  Installed drivers mentioning '$model':"
+  while IFS= read -r line; do info "    $line"; done <<<"${hits:-(none)}"
+}
+
 add_queue() {  # add_queue <uri> <lpadmin driver args...>
   local uri=$1 err; shift
   # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue.
@@ -253,15 +272,20 @@ setup_printer() {
   done <<<"$uris"
 
   local did mm ppd
-  while IFS=$'\t' read -r uri did mm; do
+  while IFS=$'\x1f' read -r uri did mm; do
     [[ -n $uri ]] || continue
     info "Found: ${mm:-$uri}"
     ppd=$(pick_driver "$did" "$mm")
     if [[ -z $ppd ]] && is_canon "$did" "$mm" && ! canon_driver_installed && install_canon_driver; then
-      ppd=$(pick_driver "$did" "$mm")
+      for _ in 1 2 3; do  # CUPS has just been restarted by the driver package
+        ppd=$(pick_driver "$did" "$mm")
+        [[ -n $ppd ]] && break
+        sleep 2
+      done
     fi
     if [[ -z $ppd ]]; then
       warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
+      explain_no_driver "$did" "$mm"
       continue
     fi
     if add_queue "$uri" -m "$ppd"; then
