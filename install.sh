@@ -18,7 +18,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-10-21
+VERSION=2026-10-22
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -76,14 +76,18 @@ install_packages() {
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
-  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon || true
+  local failed=0
+  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon || failed=1
 
   # Scanning, also optional:
   #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
   #   sane-airscan  - driverless scanning for modern scanners (including most HP all-in-ones)
   #   python3-pil   - turns scans into JPG / PDF
-  install_optional --no-install-recommends sane-utils sane-airscan python3-pil ||
+  if ! install_optional --no-install-recommends sane-utils sane-airscan python3-pil; then
+    failed=1
     warn "Scanning may not work without the packages above."
+  fi
+  if (( failed )); then missing_updates_hint; fi
 
   if (( OFFICE )); then
     say "Installing LibreOffice (this takes a while)"
@@ -96,6 +100,19 @@ install_packages() {
 # version of a config file you (or this script) changed, keep yours.
 apt_install() {
   apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+}
+
+# Ubuntu and Debian expect their "<release>-updates" package section. If it is missing from the
+# package sources while the installed system already has libraries from it, apt cannot install
+# packages that need those libraries ("unmet dependencies ... but ... is to be installed").
+missing_updates_hint() {
+  local codename
+  codename=$( (. /etc/os-release && echo "${VERSION_CODENAME:-}") 2>/dev/null )
+  [[ -n $codename ]] || return 0
+  apt-cache policy 2>/dev/null | grep -q " $codename-updates/" && return 0
+  warn "Your package sources do not include '$codename-updates', which this system's installed"
+  warn "libraries come from, so apt cannot install the packages above. Add '$codename-updates' to"
+  warn "your sources, run 'sudo apt update', then run this script again (see README.md, Troubleshooting)."
 }
 
 # Installs optional packages one at a time, so one that cannot be installed (for example a

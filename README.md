@@ -115,11 +115,16 @@ carries on, because everything it needs comes from your distribution. To clean u
 find the source with `grep -rl <host> /etc/apt/sources.list.d/` and fix or remove it.
 
 **"Could not install: ..." with "unmet dependencies ... but ... is to be installed".** Your
-package sources are probably missing Ubuntu's `noble-updates` (or your release's `-updates`)
-section, so a package matching the newer libraries already on the system cannot be found.
-The installer skips that package and carries on. To fix the sources, make sure the `Suites:`
-line in `/etc/apt/sources.list.d/ubuntu.sources` includes `noble-updates`, then run
-`sudo apt update` and the installer again.
+package sources are missing Ubuntu's `noble-updates` section (the installer says so), while the
+system already has libraries from it, so apt cannot install packages that need them. Scanning
+is affected (it needs `acl`); printing is not. Check, then add it back:
+
+```bash
+grep -n "^Suites" /etc/apt/sources.list.d/ubuntu.sources   # shows "Suites: noble" and "Suites: noble-security"
+sudo sed -i 's/^Suites: noble$/Suites: noble noble-updates noble-backports/' /etc/apt/sources.list.d/ubuntu.sources
+sudo apt update
+sudo ./install.sh
+```
 
 **The page says "No printer".** Check the printer is plugged in and switched on, then run
 `sudo bash install.sh --reset-printer`. If it still fails, see what the Pi sees:
