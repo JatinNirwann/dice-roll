@@ -5,7 +5,9 @@ and run **one script**. Afterwards, anyone on the same Wi-Fi can
 
 - **print from a web page**: open the Pi's address, upload a file, press Print, or
 - **print normally** from Windows, Mac, Linux, iPhone or Android, because the printer is
-  also shared on the network.
+  also shared on the network, and
+- **scan from the web page**, if the printer is also a scanner: scan pages and save them as
+  JPG or as one PDF.
 
 ```
 [ PC / phone ] --Wi-Fi/LAN--> [ Raspberry Pi: web page + shared printer ] --USB--> [ printer ]
@@ -45,6 +47,18 @@ pages / one- or two-sided if you need to, and press **Print**.
 Supported files: PDF, PostScript, plain text and images (PNG, JPG, GIF, BMP, TIFF). With
 `--office` also DOC(X), ODT, RTF, XLS(X), ODS, PPT(X), ODP. Upload limit: 100 MB.
 
+## Scan from the web page
+
+If the printer is an all-in-one, the page has a **Scan** section. Put the page face down on the
+glass, pick the quality (300 dpi is good for documents) and color, and press **Scan page**.
+Each page shows up as a thumbnail with a **JPG** download; scan more pages, then press
+**Save as PDF** to get them all in one file. **Clear** starts a new document.
+
+Scanning uses SANE, the standard Linux scanner drivers. That covers most USB scanners and
+all-in-ones (the Canon MF3010 works with SANE's own `pixma` driver; no Canon download needed)
+and, through `sane-airscan`, modern driverless scanners. One person scans at a time; the
+page says when the scanner is busy.
+
 ## Print directly from your devices
 
 The printer is shared as **`USB_Printer`**, with these addresses (the page also shows them,
@@ -72,6 +86,9 @@ Pi's CUPS converts it for the printer.
   Canon's own UFR II driver: the script downloads it from Canon, checks it against a pinned
   checksum, and installs it. This needs a 64-bit system (64-bit Raspberry Pi OS or Ubuntu).
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
+- Scanning runs SANE's `scanimage`. The web app's user is in the `scanner` group, which SANE
+  allows to open supported USB scanners. Scanned pages are kept for 2 hours in the service's
+  private temporary folder, then deleted.
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
 ## Security
@@ -81,6 +98,10 @@ Both ways of printing are **open to everyone on your local network, with no logi
 - the web page (port 9080) has no password, and
 - the shared printer (port 631) accepts print jobs from the same subnet only. CUPS refuses
   anything else, and remote administration of CUPS stays disabled.
+
+Scanning has no login either: anyone on your network who opens the page can scan from the
+glass. Scanned pages can only be fetched with their random ID, which only the browser that
+scanned them knows, and they are deleted after 2 hours.
 
 That is fine on a home or office network you trust. Do not forward these ports to the
 internet. To switch off direct printing and keep only the web page:
@@ -122,6 +143,12 @@ above). To check it is announced: `ippfind` on the Pi should list
 `ipp://<hostname>.local:631/printers/USB_Printer`; if not, check
 `systemctl status avahi-daemon cups`. Make sure the devices are on the same Wi-Fi/subnet
 as the Pi (guest Wi-Fi networks often isolate devices from each other).
+
+**The Scan section says "No scanner found".** Check the printer is switched on and its USB
+cable is plugged into the Pi, wait a few seconds and reload the page. To see what the Pi finds:
+`sudo -u usbprint scanimage -L`. If `sudo scanimage -L` finds the scanner but the first command
+does not, the web app is not allowed to open it: unplug the USB cable, plug it back in, and
+re-run `sudo bash install.sh`.
 
 **A job "disappears" without printing.** The printer's last error is shown under the status
 badge on the web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.

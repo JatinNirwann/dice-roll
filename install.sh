@@ -10,14 +10,15 @@
 #   2. finds the USB printer and creates a CUPS queue for it
 #   3. shares that printer on your local network, so any PC / phone on the same Wi-Fi can
 #      print to it directly (IPP / AirPrint)
-#   4. installs an upload web page as a service that starts on boot
+#   4. installs a web page as a service that starts on boot: upload a file to print it, or
+#      scan pages (if the printer is also a scanner) and save them as JPG or PDF
 #
 # Safe to re-run: it updates the app and only creates the printer queue if missing.
 
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-10-10
+VERSION=2026-10-19
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -70,17 +71,34 @@ install_packages() {
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
-  local pkg optional=()
-  for pkg in printer-driver-all ipp-usb cups-ipp-utils avahi-daemon; do
-    if apt-cache show "$pkg" >/dev/null 2>&1; then optional+=("$pkg"); else warn "package $pkg not available, skipping"; fi
-  done
+  local optional
+  mapfile -t optional < <(available_packages printer-driver-all ipp-usb cups-ipp-utils avahi-daemon)
   if (( ${#optional[@]} )); then apt-get install -y "${optional[@]}"; fi
+
+  # Scanning, also optional:
+  #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
+  #   sane-airscan  - driverless scanning for modern scanners (including most HP all-in-ones)
+  #   python3-pil   - turns scans into JPG / PDF;  acl - lets the web app's user open the scanner
+  local scanning
+  mapfile -t scanning < <(available_packages sane-utils sane-airscan python3-pil acl)
+  if (( ${#scanning[@]} )); then
+    apt-get install -y --no-install-recommends "${scanning[@]}" ||
+      warn "Could not install the scanning packages; the web page will not offer scanning."
+  fi
 
   if (( OFFICE )); then
     say "Installing LibreOffice (this takes a while)"
     apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress
     apt-get install -y fonts-liberation || true
   fi
+}
+
+# Prints the given packages that this distribution has; warns about the others.
+available_packages() {
+  local pkg
+  for pkg in "$@"; do
+    if apt-cache show "$pkg" >/dev/null 2>&1; then echo "$pkg"; else warn "package $pkg not available, skipping"; fi
+  done
 }
 
 # ------------------------------------------------------------------ 2. CUPS
@@ -352,6 +370,9 @@ install_app() {
   say "Installing the web app"
   id -u "$SERVICE_USER" >/dev/null 2>&1 ||
     useradd --system --user-group --home-dir "$STATE_DIR" --create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+  # SANE lets the "scanner" group open supported USB scanners
+  getent group scanner >/dev/null || groupadd --system scanner
+  usermod -aG scanner "$SERVICE_USER"
 
   write_app
 
@@ -440,6 +461,7 @@ main() {
   printer_ok=1; setup_printer || printer_ok=0
   share_printer
   install_app
+  setup_scanner
 
   say "Done"
   local ip host
@@ -458,6 +480,33 @@ main() {
   (( printer_ok )) || warn "No printer is set up yet, so printing will not work until it is (see above)."
 }
 
+# ------------------------------------------------------------------ 5. scanning
+# SANE gives the "scanner" group access to a supported USB scanner when it is plugged in.
+# Re-announce the USB devices already plugged in, so that happens now without replugging,
+# then check the scanner as the web app's user sees it.
+setup_scanner() {
+  say "Setting up scanning"
+  if ! command -v scanimage >/dev/null; then
+    warn "Scanning is not installed, so the web page will not offer it."
+    return 0
+  fi
+  if command -v udevadm >/dev/null; then
+    udevadm trigger --action=change --subsystem-match=usb --property-match=DEVTYPE=usb_device 2>/dev/null || true
+    udevadm settle --timeout=15 2>/dev/null || true
+  fi
+  info "Looking for scanners (takes a few seconds)..."
+  local found line
+  found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null || true)
+  if [[ -n $found ]]; then
+    while IFS= read -r line; do info "Found scanner: $line"; done <<<"$found"
+  elif [[ -n $(timeout 120 scanimage -f '%d%n' 2>/dev/null || true) ]]; then
+    warn "A scanner is connected, but the web app is not allowed to use it."
+    warn "Unplug the printer's USB cable, plug it back in, and re-run this script."
+  else
+    info "No scanner found. That is fine if your printer cannot scan; otherwise check it is switched on."
+  fi
+}
+
 # ------------------------------------------------------------------ the web app itself
 # Written to $INSTALL_DIR on every run. To change the app, edit the text between the markers.
 write_app() {
@@ -468,10 +517,13 @@ write_app() {
 
 Open the page from any device on the LAN, pick a file, and it is printed on the
 USB printer attached to this machine. Printing itself is done by CUPS (`lp`);
-this app is only the upload form and a status view.
+this app is only the upload form and a status view. If the machine has a scanner
+(SANE's `scanimage`), the page can also scan pages and save them as JPG or PDF.
 """
+import io
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -479,8 +531,13 @@ import threading
 import time
 from collections import deque
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
+
+try:
+    from PIL import Image
+except ImportError:  # scanning needs Pillow; printing does not
+    Image = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "9080"))
@@ -615,6 +672,144 @@ def submit(printer, path, title, copies, pages, sides):
     return int(m.group(1))
 
 
+# ------------------------------------------------------------------ scanning
+SCANIMAGE = shutil.which("scanimage")
+SCAN_ENABLED = bool(SCANIMAGE and Image)
+SCAN_DIR = tempfile.mkdtemp(prefix="scans-")  # the service has a private /tmp
+SCAN_TTL = 2 * 3600                           # seconds a scanned page is kept
+SCAN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{12}$")
+MODE_LABELS = {"Color": "Color", "Gray": "Grayscale", "Lineart": "Black & white"}
+DPI_CHOICES = (75, 150, 200, 300, 600)
+
+scan_lock = threading.Lock()  # the scanner is one device: one scan or search at a time
+search_lock = threading.Lock()
+scanners = {"list": [], "checked": 0.0, "searching": False, "scanning": False}
+pages = {}                    # page id -> {path, thumb, w, h, dpi, gray, time}
+pages_lock = threading.Lock()
+
+
+def scanner_options(device):
+    """Modes and resolutions the scanner offers (from `scanimage -A`), or None if unknown."""
+    try:
+        r = run([SCANIMAGE, "-d", device, "-A"], timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    modes, dpis = [], []
+    m = re.search(r"^\s+--mode\s+(\S+)", r.stdout, re.M)
+    if m:
+        modes = [x for x in m.group(1).split("|") if x in MODE_LABELS]
+    m = re.search(r"^\s+--resolution\s+(\S+?)dpi", r.stdout, re.M)
+    if m:
+        spec = m.group(1)
+        if ".." in spec:  # a range such as 50..1200
+            lo, hi = (float(x) for x in spec.split("..", 1))
+            dpis = [d for d in DPI_CHOICES if lo <= d <= hi]
+        else:             # a list such as auto||75|150|300|600
+            dpis = sorted({int(x) for x in spec.split("|") if x.isdigit()})
+    return {"modes": modes, "dpis": dpis}
+
+
+def search_scanners():
+    """Refresh the scanner list in the background: `scanimage -L` takes several seconds."""
+    try:
+        if not scan_lock.acquire(blocking=False):
+            return  # a scan is running; keep the current list
+        try:
+            out = run([SCANIMAGE, "-f", "%d\t%v %m%n"], timeout=90).stdout
+            known = {s["device"]: s for s in scanners["list"]}
+            found = []
+            for line in out.splitlines():
+                device, _, name = line.partition("\t")
+                if not device:
+                    continue
+                options = (known.get(device) or {}).get("options") or scanner_options(device)
+                found.append({"device": device, "name": name.strip() or device, "options": options})
+        finally:
+            scan_lock.release()
+        # scanners attached to this machine first, network scanners after
+        found.sort(key=lambda s: s["device"].startswith(("airscan:", "escl:")))
+        scanners["list"] = found
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        scanners["checked"] = time.time()
+        scanners["searching"] = False
+
+
+def maybe_search_scanners():
+    age = time.time() - scanners["checked"]
+    if not SCAN_ENABLED or age < (60 if scanners["list"] else 15):
+        return
+    with search_lock:
+        if scanners["searching"]:
+            return
+        scanners["searching"] = True
+    threading.Thread(target=search_scanners, daemon=True).start()
+
+
+def forget_old_pages():
+    now = time.time()
+    with pages_lock:
+        for page_id, page in list(pages.items()):
+            if now - page["time"] > SCAN_TTL:
+                del pages[page_id]
+                for path in (page["path"], page["thumb"]):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+
+
+def get_page(page_id):
+    if not SCAN_ID_RE.match(page_id):
+        return None
+    with pages_lock:
+        return pages.get(page_id)
+
+
+def jpegs_to_pdf(page_list):
+    """A PDF with one scanned page per sheet. The JPEGs are embedded as they are (no re-encoding)."""
+    out = io.BytesIO()
+    offsets = {}
+
+    def obj(num, body):
+        offsets[num] = out.tell()
+        out.write(b"%d 0 obj\n" % num + body + b"\nendobj\n")
+
+    out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    kids = " ".join("%d 0 R" % (3 + 3 * i) for i in range(len(page_list)))
+    obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
+    obj(2, ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(page_list))).encode())
+    for i, page in enumerate(page_list):
+        with open(page["path"], "rb") as f:
+            data = f.read()
+        num = 3 + 3 * i
+        width, height = page["w"] * 72 / page["dpi"], page["h"] * 72 / page["dpi"]
+        obj(num, ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R "
+                  "/Resources << /XObject << /Im0 %d 0 R >> >> >>" % (width, height, num + 1, num + 2)).encode())
+        draw = ("q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (width, height)).encode()
+        obj(num + 1, b"<< /Length %d >>\nstream\n" % len(draw) + draw + b"\nendstream")
+        obj(num + 2, ("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s "
+                      "/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n"
+                      % (page["w"], page["h"], "DeviceGray" if page["gray"] else "DeviceRGB", len(data))).encode()
+                     + data + b"\nendstream")
+    xref = out.tell()
+    count = 3 + 3 * len(page_list)
+    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % count)
+    for num in range(1, count):
+        out.write(b"%010d 00000 n \n" % offsets[num])
+    out.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (count, xref))
+    out.seek(0)
+    return out
+
+
+def attachment(resp, filename):
+    resp.headers["Content-Disposition"] = 'attachment; filename="%s"' % filename
+    return resp
+
+
 @app.route("/")
 def index():
     resp = send_from_directory(HERE, "index.html")
@@ -633,8 +828,17 @@ def api_status():
         printer = {"name": name, **printers[name]}
     active = active_job_ids(name) if name else set()
     jobs = [{**j, "status": "printing" if j["id"] in active else "sent"} for j in recent_jobs]
+    maybe_search_scanners()
+    scan = {
+        "enabled": SCAN_ENABLED,
+        "searching": scanners["searching"] and not scanners["list"],
+        "busy": scanners["scanning"],
+        "scanners": [{"device": s["device"], "name": s["name"],
+                      "modes": [[m, MODE_LABELS[m]] for m in ((s["options"] or {}).get("modes") or [])],
+                      "dpis": (s["options"] or {}).get("dpis") or []} for s in scanners["list"]],
+    }
     return jsonify(printer=printer, jobs=jobs, types=sorted(ALLOWED_TYPES), office=bool(SOFFICE),
-                   max_mb=MAX_UPLOAD_MB)
+                   max_mb=MAX_UPLOAD_MB, scan=scan)
 
 
 @app.route("/api/print", methods=["POST"])
@@ -692,6 +896,89 @@ def api_cancel(job_id):
     return jsonify(ok=True)
 
 
+@app.route("/api/scan", methods=["POST"])
+def api_scan():
+    if not SCAN_ENABLED:
+        return jsonify(error="Scanning is not installed on this machine. Re-run install.sh."), 503
+    device = request.form.get("device", "")
+    scanner = next((s for s in scanners["list"] if s["device"] == device), None)
+    if scanner is None:
+        return jsonify(error="That scanner is not available any more. Reload the page."), 400
+    options = scanner["options"] or {}
+    cmd = [SCANIMAGE, "-d", device, "--format=png"]
+    dpi = request.form.get("dpi", "")
+    if dpi:
+        if not dpi.isdigit() or int(dpi) not in (options.get("dpis") or DPI_CHOICES):
+            return jsonify(error="Unsupported resolution."), 400
+        cmd += ["--resolution", dpi]
+    mode = request.form.get("mode", "")
+    if mode:
+        if mode not in (options.get("modes") or MODE_LABELS):
+            return jsonify(error="Unsupported color mode."), 400
+        cmd += ["--mode", mode]
+
+    # wait out a background scanner search (a few seconds), but not another person's scan
+    if scanners["scanning"] or not scan_lock.acquire(timeout=20):
+        return jsonify(error="The scanner is busy. Try again in a moment."), 409
+    scanners["scanning"] = True
+    page_id = secrets.token_urlsafe(9)
+    path = os.path.join(SCAN_DIR, page_id + ".jpg")
+    raw = os.path.join(SCAN_DIR, page_id + ".png")
+    try:
+        forget_old_pages()
+        with open(raw, "wb") as f:
+            r = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, timeout=300,
+                               env={**os.environ, "LC_ALL": "C"})
+        if r.returncode != 0 or os.path.getsize(raw) == 0:
+            reason = r.stderr.decode(errors="replace").strip().splitlines()
+            return jsonify(error="Scan failed: " + (reason[-1] if reason else "no image from the scanner")), 500
+        with Image.open(raw) as im:
+            # the resolution actually used: as asked, else what the scanner wrote into the image
+            page_dpi = int(dpi) if dpi else int(round(im.info.get("dpi", (300, 300))[0])) or 300
+            gray = im.mode in ("1", "L", "LA", "I", "I;16")
+            im = im.convert("L" if gray else "RGB")
+            im.save(path, "JPEG", quality=90, dpi=(page_dpi, page_dpi))
+            width, height = im.size
+            im.thumbnail((400, 400))
+            im.save(path[:-4] + "-thumb.jpg", "JPEG", quality=80)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error="Scan failed: %s" % exc), 500
+    finally:
+        scanners["scanning"] = False
+        scan_lock.release()
+        try:
+            os.remove(raw)
+        except OSError:
+            pass
+    with pages_lock:
+        pages[page_id] = {"path": path, "thumb": path[:-4] + "-thumb.jpg", "w": width, "h": height,
+                          "dpi": page_dpi, "gray": gray, "time": time.time()}
+    return jsonify(id=page_id, width=width, height=height)
+
+
+@app.route("/api/scan/<page_id>.jpg")
+def api_scan_page(page_id):
+    page = get_page(page_id)
+    if page is None:
+        return jsonify(error="This scan has expired."), 404
+    if request.args.get("thumb"):
+        return send_file(page["thumb"], mimetype="image/jpeg")
+    resp = send_file(page["path"], mimetype="image/jpeg")
+    if request.args.get("download"):
+        attachment(resp, "scan-%s.jpg" % time.strftime("%Y%m%d-%H%M%S", time.localtime(page["time"])))
+    return resp
+
+
+@app.route("/api/scan/pdf", methods=["POST"])
+def api_scan_pdf():
+    ids = [i for i in request.form.get("ids", "").split(",") if i]
+    page_list = [get_page(i) for i in ids]
+    if not page_list or None in page_list:
+        return jsonify(error="Some scanned pages have expired. Scan them again."), 404
+    resp = send_file(jpegs_to_pdf(page_list), mimetype="application/pdf")
+    return attachment(resp, "scan-%s.pdf" % time.strftime("%Y%m%d-%H%M%S"))
+
+
 @app.errorhandler(413)
 def too_large(_):
     return jsonify(error=f"File is too large (limit {MAX_UPLOAD_MB} MB)."), 413
@@ -720,6 +1007,7 @@ __APP_PY__
     :root { --bg: #11141b; --card: #1a1f2a; --text: #e8ebf2; --muted: #98a2b3; --line: #2d3443; --accent: #3b82f6; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }  /* also for elements styled display:flex */
   body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
   main { max-width: 640px; margin: 0 auto; padding: 20px 16px 48px; }
   header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
@@ -761,6 +1049,15 @@ __APP_PY__
   code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line);
          border-radius: 8px; padding: 6px 10px; font-size: .85rem; }
   button.small { padding: 6px 12px; font-size: .85rem; background: var(--bg); color: var(--text); border: 1px solid var(--line); }
+  #scan-msg { margin-top: 12px; font-size: .95rem; min-height: 1.4em; }
+  #scan-pages { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
+  #scan-pages:not(:empty) { margin-top: 14px; }
+  #scan-pages li { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
+  #scan-pages img { display: block; width: 100%; aspect-ratio: 210 / 297; object-fit: contain; background: #fff; }
+  #scan-pages .bar { display: flex; align-items: center; gap: 6px; padding: 2px 4px 2px 8px; font-size: .8rem; color: var(--muted); }
+  #scan-pages .bar span { flex: 1; }
+  #scan-pages a { color: var(--accent); text-decoration: none; }
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
 </style>
 </head>
 <body>
@@ -793,6 +1090,25 @@ __APP_PY__
     <button id="print" disabled>Print</button>
     <progress id="bar" max="100" value="0"></progress>
     <div id="msg"></div>
+  </section>
+
+  <section class="card" id="scan-card" hidden>
+    <h2>Scan</h2>
+    <p class="hint" id="scan-hint"></p>
+    <div id="scan-controls" hidden>
+      <div class="options">
+        <label id="scanner-label" hidden>Scanner <select id="scanner"></select></label>
+        <label>Quality <select id="dpi"></select></label>
+        <label id="mode-label">Color <select id="mode"></select></label>
+      </div>
+      <button id="scan">Scan page</button>
+      <div id="scan-msg"></div>
+      <ul id="scan-pages"></ul>
+      <div class="row" id="page-actions" hidden>
+        <button id="save-pdf">Save as PDF</button>
+        <button class="small" id="clear-pages">Clear</button>
+      </div>
+    </div>
   </section>
 
   <section class="card" id="share" hidden>
@@ -891,6 +1207,116 @@ function copyText(id, btn) {
 }
 document.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyText(b.dataset.copy, b));
 
+// ---------------------------------------------------------------- scanning
+let scanPages = [];   // scanned pages of the current document, in order: [{id}]
+let scanners = [];
+let scannerSig = "";
+let scanning = false;
+try { scanPages = JSON.parse(sessionStorage.getItem("scanPages") || "[]"); } catch (_) {}
+const savePages = () => { try { sessionStorage.setItem("scanPages", JSON.stringify(scanPages)); } catch (_) {} };
+
+function setScanMsg(text, cls) { $("scan-msg").textContent = text; $("scan-msg").className = cls || ""; }
+
+function fillSelect(sel, items, preferred) {  // items: [[value, label]]; keeps the current choice if still offered
+  const keep = sel.value, values = items.map(([v]) => String(v));
+  sel.innerHTML = items.map(([v, l]) => `<option value="${esc(String(v))}">${esc(String(l))}</option>`).join("");
+  sel.value = values.includes(keep) ? keep : values.includes(String(preferred)) ? String(preferred) : (values[0] || "");
+}
+
+function updateScanOptions() {
+  const s = scanners.find(x => x.device === $("scanner").value) || scanners[0];
+  if (!s) return;
+  const dpis = s.dpis.length ? s.dpis : [150, 300, 600];
+  fillSelect($("dpi"), dpis.map(d => [d, d + " dpi" + (d <= 150 ? " (fast)" : d >= 600 ? " (slow)" : "")]),
+             dpis.includes(300) ? 300 : dpis[Math.floor(dpis.length / 2)]);
+  $("mode-label").hidden = !s.modes.length;  // unknown: let the scanner use its default
+  fillSelect($("mode"), s.modes, "Color");
+}
+$("scanner").onchange = updateScanOptions;
+
+function renderScan(scan) {
+  $("scan-card").hidden = !scan.enabled;
+  if (!scan.enabled) return;
+  scanners = scan.scanners;
+  $("scan-controls").hidden = !scanners.length;
+  $("scan-hint").textContent = !scanners.length
+    ? (scan.searching ? "Looking for scanners…" : "No scanner found. Check it is plugged in and switched on.")
+    : scan.busy && !scanning ? "The scanner is busy: someone else is scanning."
+    : "Put the page face down on the glass, then press Scan.";
+  const sig = JSON.stringify(scanners);
+  if (sig === scannerSig) return;  // rebuild the menus only when the scanners change
+  scannerSig = sig;
+  fillSelect($("scanner"), scanners.map(s => [s.device, s.name]));
+  $("scanner-label").hidden = scanners.length < 2;
+  updateScanOptions();
+}
+
+function renderPages() {
+  $("scan-pages").innerHTML = scanPages.map((p, i) =>
+    `<li><img src="/api/scan/${p.id}.jpg?thumb=1" alt="Page ${i + 1}" data-id="${p.id}">` +
+    `<div class="bar"><span>Page ${i + 1}</span><a href="/api/scan/${p.id}.jpg?download=1" download>JPG</a>` +
+    `<button class="link" data-remove="${i}" aria-label="Remove page ${i + 1}">✕</button></div></li>`).join("");
+  $("page-actions").hidden = !scanPages.length;
+  $("scan").textContent = scanning ? "Scanning…" : scanPages.length ? "Scan another page" : "Scan page";
+  $("scan").disabled = scanning;
+}
+
+$("scan-pages").onclick = e => {
+  const i = e.target.dataset && e.target.dataset.remove;
+  if (i !== undefined) { scanPages.splice(+i, 1); savePages(); renderPages(); }
+};
+// pages are kept on the server for 2 hours; drop ones that have expired
+$("scan-pages").addEventListener("error", e => {
+  if (e.target.dataset && e.target.dataset.id) {
+    scanPages = scanPages.filter(p => p.id !== e.target.dataset.id); savePages(); renderPages();
+  }
+}, true);
+
+$("scan").onclick = async () => {
+  scanning = true;
+  renderPages();
+  setScanMsg("Scanning… at high quality this can take a minute.");
+  const form = new FormData();
+  form.append("device", $("scanner").value);
+  form.append("dpi", $("dpi").value);
+  if (!$("mode-label").hidden) form.append("mode", $("mode").value);
+  let data;
+  try { data = await (await fetch("/api/scan", {method: "POST", body: form})).json(); }
+  catch (_) { data = {error: "Could not reach the server."}; }
+  scanning = false;
+  if (data.id) {
+    scanPages.push({id: data.id});
+    savePages();
+    setScanMsg(`Page ${scanPages.length} scanned.`, "ok");
+  } else {
+    setScanMsg(data.error || "Scan failed.", "err");
+  }
+  renderPages();
+};
+
+$("save-pdf").onclick = async () => {
+  $("save-pdf").disabled = true;
+  setScanMsg("Making the PDF…");
+  const form = new FormData();
+  form.append("ids", scanPages.map(p => p.id).join(","));
+  try {
+    const r = await fetch("/api/scan/pdf", {method: "POST", body: form});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Could not make the PDF.");
+    const name = (/filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "") || [])[1] || "scan.pdf";
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    setScanMsg(`Saved ${name} (${scanPages.length} page${scanPages.length > 1 ? "s" : ""}).`, "ok");
+  } catch (e) {
+    setScanMsg(e.message, "err");
+  }
+  $("save-pdf").disabled = false;
+};
+
+$("clear-pages").onclick = () => { scanPages = []; savePages(); setScanMsg(""); renderPages(); };
+
 $("jobs").onclick = async e => {
   const id = e.target.dataset && e.target.dataset.cancel;
   if (!id) return;
@@ -922,6 +1348,7 @@ async function refresh() {
   $("types").textContent = "PDF, images, text" + (s.office ? ", Word / Excel / PowerPoint" : "") +
                             " · up to " + s.max_mb + " MB";
   $("picker").accept = s.types.map(t => "." + t).join(",");
+  if (s.scan) renderScan(s.scan);
 
   $("jobs").innerHTML = s.jobs.length ? s.jobs.map(j =>
     `<li><span class="name">${esc(j.name)}${j.copies > 1 ? " ×" + j.copies : ""}</span>` +
@@ -931,6 +1358,7 @@ async function refresh() {
 }
 
 renderFiles();
+renderPages();
 refresh();
 setInterval(refresh, 3000);
 </script>
