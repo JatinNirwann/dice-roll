@@ -114,6 +114,13 @@ come from a third-party repository you added for something else. The installer w
 carries on, because everything it needs comes from your distribution. To clean up the warning,
 find the source with `grep -rl <host> /etc/apt/sources.list.d/` and fix or remove it.
 
+**"Could not install: ..." with "unmet dependencies ... but ... is to be installed".** Your
+package sources are probably missing Ubuntu's `noble-updates` (or your release's `-updates`)
+section, so a package matching the newer libraries already on the system cannot be found.
+The installer skips that package and carries on. To fix the sources, make sure the `Suites:`
+line in `/etc/apt/sources.list.d/ubuntu.sources` includes `noble-updates`, then run
+`sudo apt update` and the installer again.
+
 **The page says "No printer".** Check the printer is plugged in and switched on, then run
 `sudo bash install.sh --reset-printer`. If it still fails, see what the Pi sees:
 
@@ -161,6 +168,7 @@ badge on the web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log
 ```bash
 sudo systemctl disable --now usb-wifi-print
 sudo rm -rf /etc/systemd/system/usb-wifi-print.service /opt/usb-wifi-print /var/lib/usb-wifi-print
+sudo rm -f /etc/udev/rules.d/70-usb-wifi-print-scanner.rules
 sudo userdel usbprint
 sudo lpadmin -x USB_Printer
 sudo cupsctl --no-share-printers

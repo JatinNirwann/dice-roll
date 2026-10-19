@@ -18,10 +18,11 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-10-20
+VERSION=2026-10-21
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
+SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
 QUEUE=USB_Printer
 PORT=9080
 OFFICE=0
@@ -70,25 +71,19 @@ install_packages() {
   apt_install cups cups-filters ghostscript curl python3 python3-flask python3-waitress ||
     die "could not install the required packages (see the apt errors above)"
 
-  # Nice to have: skipped quietly if this distro does not ship them.
+  # Nice to have:
   #   printer-driver-all  - drivers for HP, Epson, Brother, Samsung, Canon (Gutenprint), ...
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
-  local optional
-  mapfile -t optional < <(available_packages printer-driver-all ipp-usb cups-ipp-utils avahi-daemon)
-  if (( ${#optional[@]} )); then apt_install "${optional[@]}"; fi
+  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon || true
 
   # Scanning, also optional:
   #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
   #   sane-airscan  - driverless scanning for modern scanners (including most HP all-in-ones)
-  #   python3-pil   - turns scans into JPG / PDF;  acl - lets the web app's user open the scanner
-  local scanning
-  mapfile -t scanning < <(available_packages sane-utils sane-airscan python3-pil acl)
-  if (( ${#scanning[@]} )); then
-    apt_install --no-install-recommends "${scanning[@]}" ||
-      warn "Could not install the scanning packages; the web page will not offer scanning."
-  fi
+  #   python3-pil   - turns scans into JPG / PDF
+  install_optional --no-install-recommends sane-utils sane-airscan python3-pil ||
+    warn "Scanning may not work without the packages above."
 
   if (( OFFICE )); then
     say "Installing LibreOffice (this takes a while)"
@@ -103,12 +98,20 @@ apt_install() {
   apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-# Prints the given packages that this distribution has; warns about the others.
-available_packages() {
-  local pkg
+# Installs optional packages one at a time, so one that cannot be installed (for example a
+# version mismatch in your package sources) does not take the others down with it. Packages
+# this distribution does not have are skipped. Returns 1 if any failed.
+install_optional() {  # install_optional [--no-install-recommends] pkg...
+  local opts=() pkg failed=()
+  if [[ ${1:-} == --no-install-recommends ]]; then opts=("$1"); shift; fi
   for pkg in "$@"; do
-    if apt-cache show "$pkg" >/dev/null 2>&1; then echo "$pkg"; else warn "package $pkg not available, skipping"; fi
+    if ! apt-cache show "$pkg" >/dev/null 2>&1; then
+      warn "package $pkg is not available here, skipping"
+    elif ! apt_install ${opts[@]+"${opts[@]}"} "$pkg"; then
+      failed+=("$pkg")
+    fi
   done
+  (( ${#failed[@]} == 0 )) || { warn "Could not install: ${failed[*]} (see the apt errors above)"; return 1; }
 }
 
 # ------------------------------------------------------------------ 2. CUPS
@@ -492,16 +495,24 @@ main() {
 }
 
 # ------------------------------------------------------------------ 5. scanning
-# SANE gives the "scanner" group access to a supported USB scanner when it is plugged in.
-# Re-announce the USB devices already plugged in, so that happens now without replugging,
-# then check the scanner as the web app's user sees it.
+# Lets the "scanner" group open supported USB scanners when they are plugged in, re-announces
+# the USB devices already plugged in so that happens now without replugging, then checks the
+# scanner as the web app's user sees it.
 setup_scanner() {
   say "Setting up scanning"
   if ! command -v scanimage >/dev/null; then
     warn "Scanning is not installed, so the web page will not offer it."
     return 0
   fi
+  # SANE's own rule grants the access with setfacl, which needs the "acl" package; this rule
+  # does the same with plain group ownership, so it works without it.
+  cat >"$SCANNER_RULE" <<'EOF'
+# Written by usb-wifi-print's install.sh: the "scanner" group (the web app) may open USB scanners
+# that SANE supports. Remove this file to undo.
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{libsane_matched}=="yes", GROUP="scanner", MODE="0664"
+EOF
   if command -v udevadm >/dev/null; then
+    udevadm control --reload-rules 2>/dev/null || true
     udevadm trigger --action=change --subsystem-match=usb --property-match=DEVTYPE=usb_device 2>/dev/null || true
     udevadm settle --timeout=15 2>/dev/null || true
   fi
