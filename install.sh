@@ -18,7 +18,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-10-19
+VERSION=2026-10-20
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -55,6 +55,10 @@ EOF
 install_packages() {
   say "Installing packages (CUPS, printer drivers, web server)  [installer $VERSION]"
   export DEBIAN_FRONTEND=noninteractive
+  # An earlier install that was cut off (closed SSH session, power loss, Ctrl-C) blocks every
+  # new one with "dpkg was interrupted". Finish it first; this does nothing if nothing is pending.
+  dpkg --force-confdef --force-confold --configure -a ||
+    die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
   # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
   # fail even when the distribution's own lists, which have everything this needs, updated fine.
   if ! apt-get update; then
@@ -63,7 +67,7 @@ install_packages() {
   fi
 
   # Required: the install stops if any of these cannot be installed.
-  apt-get install -y cups cups-filters ghostscript curl python3 python3-flask python3-waitress ||
+  apt_install cups cups-filters ghostscript curl python3 python3-flask python3-waitress ||
     die "could not install the required packages (see the apt errors above)"
 
   # Nice to have: skipped quietly if this distro does not ship them.
@@ -73,7 +77,7 @@ install_packages() {
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
   local optional
   mapfile -t optional < <(available_packages printer-driver-all ipp-usb cups-ipp-utils avahi-daemon)
-  if (( ${#optional[@]} )); then apt-get install -y "${optional[@]}"; fi
+  if (( ${#optional[@]} )); then apt_install "${optional[@]}"; fi
 
   # Scanning, also optional:
   #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
@@ -82,15 +86,21 @@ install_packages() {
   local scanning
   mapfile -t scanning < <(available_packages sane-utils sane-airscan python3-pil acl)
   if (( ${#scanning[@]} )); then
-    apt-get install -y --no-install-recommends "${scanning[@]}" ||
+    apt_install --no-install-recommends "${scanning[@]}" ||
       warn "Could not install the scanning packages; the web page will not offer scanning."
   fi
 
   if (( OFFICE )); then
     say "Installing LibreOffice (this takes a while)"
-    apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress
-    apt-get install -y fonts-liberation || true
+    apt_install --no-install-recommends libreoffice-writer libreoffice-calc libreoffice-impress
+    apt_install fonts-liberation || true
   fi
+}
+
+# apt-get install that never stops to ask a question: when an updated package ships a new
+# version of a config file you (or this script) changed, keep yours.
+apt_install() {
+  apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
 # Prints the given packages that this distribution has; warns about the others.
@@ -113,7 +123,8 @@ start_cups() {
 
 wait_for_cups() {
   local _
-  for _ in $(seq 1 20); do lpstat -r >/dev/null 2>&1 && return 0; sleep 1; done
+  # check the text: `lpstat -r` exits 0 even when it says "scheduler is not running"
+  for _ in $(seq 1 20); do LC_ALL=C lpstat -r 2>/dev/null | grep -qx "scheduler is running" && return 0; sleep 1; done
   die "CUPS did not start - check: systemctl status cups"
 }
 
@@ -210,7 +221,7 @@ install_canon_driver() {
     warn "Canon's download does not match the expected checksum, so it was not installed."
   elif ! tar -xzf "$tmp/ufr2.tar.gz" -C "$tmp" --wildcards "*/$dir/Debian/*.deb"; then
     warn "Could not unpack Canon's driver."
-  elif ! apt-get install -y "$(find "$tmp" -path "*/$dir/Debian/*.deb" -print -quit)"; then
+  elif ! apt_install "$(find "$tmp" -path "*/$dir/Debian/*.deb" -print -quit)"; then
     warn "Could not install Canon's driver (see the apt errors above)."
   else
     ok=1
