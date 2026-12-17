@@ -7,23 +7,23 @@
 # This one file is everything, including the web app (see write_app at the bottom).
 # Copy it to the Raspberry Pi, run it, and it:
 #   1. installs CUPS, printer drivers and the Python web stack
-#   2. finds the USB printer and creates a CUPS queue for it
-#   3. shares that printer on your local network, so any PC / phone on the same Wi-Fi can
-#      print to it directly (IPP / AirPrint)
-#   4. installs a web page as a service that starts on boot: upload a file to print it, or
-#      scan pages (if the printer is also a scanner) and save them as JPG or PDF
+#   2. finds every USB printer plugged in and creates a CUPS queue for each
+#   3. shares the printers on your local network, so any PC / phone on the same Wi-Fi can
+#      print to them directly (IPP / AirPrint)
+#   4. installs a web page as a service that starts on boot: pick a printer and upload a file
+#      to print it, or scan pages (from a printer that can scan) and save them as JPG or PDF
 #
-# Safe to re-run: it updates the app and only creates the printer queue if missing.
+# Safe to re-run: it updates the app and only sets up printers that are not set up yet, so
+# to add a printer, plug it in, switch it on and run this again.
 
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-10-22
+VERSION=2026-12-17
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
 SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
-QUEUE=USB_Printer
 PORT=9080
 OFFICE=0
 RESET_PRINTER=0
@@ -47,7 +47,8 @@ Usage: sudo bash install.sh [options]
   --office          also install LibreOffice so Word/Excel/PowerPoint files can be
                     printed (large download, slow on a Raspberry Pi)
   --port N          port for the web page (default $PORT)
-  --reset-printer   delete the existing '$QUEUE' queue and detect the printer again
+  --reset-printer   remove the setup of every USB printer and set up the ones that are
+                    connected now again (e.g. after replacing a printer)
   -h, --help        show this help
 EOF
 }
@@ -172,7 +173,8 @@ ippusb_uris() {
 # Find the driver (PPD) for a printer by matching its manufacturer/model against the
 # full driver list (`lpinfo -m` cannot filter reliably). Exact matches only: a wrong
 # driver prints garbage, so printing nothing and saying so is better than guessing.
-# Prints the PPD name, or nothing. Among matches, prefers ones that need no proprietary plugin.
+# Prints the PPD name, or nothing. Among matches, prefers ones that need no proprietary plugin,
+# then the printer maker's own driver (HP's, from HPLIP, for HP printers), then recommended ones.
 pick_driver() {  # pick_driver <device-id> <make-and-model>
   # shellcheck disable=SC2016  # awk program, not shell
   lpinfo -l -m 2>/dev/null | awk -v did="$1" -v mm="$2" '
@@ -190,7 +192,7 @@ pick_driver() {  # pick_driver <device-id> <make-and-model>
       return m
     }
     function mfgname(id,   m) { m = norm(field(id, "MFG")); return m != "" ? m : norm(field(id, "MANUFACTURER")) }
-    function flush(   rm, rd, name, text, tier, score) {
+    function flush(   rm, rd, name, text, tier, score, own) {
       if (rname == "") return
       rm = mfgname(rdid); rd = model(rdid, rm)
       tier = 0
@@ -200,7 +202,8 @@ pick_driver() {  # pick_driver <device-id> <make-and-model>
         if (pmm != "" && norm(text) == pmm) tier = 1
       }
       if (tier) {
-        score = tier * 100 + (rmm ~ /proprietary/ ? 0 : 10) + (rmm ~ /recommended/ ? 5 : 0)
+        own = (rmm ~ /hpcups/ || rname ~ /hpcups|hplip|postscript-hp/)  # HPs drivers: hpcups and its PostScript PPDs
+        score = tier * 100 + (rmm ~ /proprietary/ ? 0 : 10) + (own ? 7 : 0) + (rmm ~ /recommended/ ? 5 : 0)
         if (score > best) { best = score; bestname = rname }
       }
       rname = rmm = rdid = ""
@@ -214,6 +217,38 @@ pick_driver() {  # pick_driver <device-id> <make-and-model>
 
 is_canon() {  # is_canon <device-id> <make-and-model>
   [[ ${1,,} == *mfg:canon* || ${2,,} == canon* ]]
+}
+
+is_hp() {  # is_hp <device-id> <make-and-model>
+  [[ ${1,,} =~ (^|;)(mfg|manufacturer):(hp|hewlett-packard)\; || ${2,,} == "hp "* || ${2,,} == hewlett-packard* ]]
+}
+
+hp_driver_installed() {
+  dpkg-query -W -f='${Status}\n' printer-driver-hpcups 2>/dev/null | grep -q "install ok installed"
+}
+
+# HP's own Linux driver is HPLIP (its printing part is "hpcups"). HP publishes it as open source
+# and the distribution ships it, so unlike Canon's it comes from apt rather than a download from
+# the maker. It normally arrives with printer-driver-all; this makes sure an HP printer gets it.
+install_hp_driver() {
+  info "HP printers use HP's own Linux driver (HPLIP). Installing it..."
+  if apt_install printer-driver-hpcups; then
+    wait_for_cups
+    info "Installed HP's driver."
+    return 0
+  fi
+  warn "Could not install HP's driver (see the apt errors above)."
+  missing_updates_hint
+  return 1
+}
+
+# How to describe a driver in messages: the printer maker's own, or just its name.
+driver_label() {  # driver_label <ppd>
+  case $1 in
+    *hpcups*|hplip:*) printf "HP's own driver (HPLIP): %s" "$1" ;;
+    CNRCUPS*|*/CNRCUPS*) printf "Canon's own driver (UFR II): %s" "$1" ;;
+    *) printf 'driver %s' "$1" ;;
+  esac
 }
 
 canon_driver_installed() {
@@ -267,33 +302,121 @@ explain_no_driver() {
            awk '/^install ok installed/ { print $4, $5; exit }')
     info "  Canon driver:    ${line:-not installed}"
   fi
+  if is_hp "$1" "$2"; then
+    info "  HP driver:       $(hp_driver_installed && echo 'installed (HPLIP hpcups)' || echo 'not installed')"
+  fi
   hits=$(lpinfo -m 2>/dev/null | grep -iF -- "$model" | head -n 5 || true)
   info "  Installed drivers mentioning '$model':"
   while IFS= read -r line; do info "    $line"; done <<<"${hits:-(none)}"
 }
 
-add_queue() {  # add_queue <uri> <lpadmin driver args...>
-  local uri=$1 err; shift
+# Normalized make and model, for comparing names: lowercase letters and digits only,
+# "Hewlett-Packard" as "hp", no trailing "series".
+norm_model() {  # norm_model <make-and-model>
+  local s=${1,,}
+  s=${s//hewlett-packard/hp}; s=${s//[^a-z0-9]/}; s=${s%series}
+  printf '%s' "$s"
+}
+
+# Prints "queue US device-uri" (US = \x1f) for each printer on this machine that is connected by
+# USB: directly, or through ipp-usb, which serves USB printers on local ports from 60000 up.
+usb_queues() {
+  { LC_ALL=C lpstat -v 2>/dev/null || true; } | awk '
+    /^device for / {
+      name = $3; sub(/:$/, "", name); uri = $4
+      if (uri ~ /^usb:\/\// || uri ~ /^ipps?:\/\/(127\.0\.0\.1|localhost):6[0-9][0-9][0-9][0-9]\//)
+        printf "%s\037%s\n", name, uri
+    }'
+}
+
+queue_description() {  # queue_description <queue>: the name people see, e.g. "Canon MF3010"
+  { LC_ALL=C lpstat -l -p "$1" 2>/dev/null || true; } |
+    sed -n '/^[[:space:]]*Description: /{s/^[[:space:]]*Description: //p;q}'
+}
+
+# A free queue name made from the make and model, e.g. "HP_Ink_Tank_310". The name ends up in
+# the printer's network address, so it is kept to letters, digits and "_".
+queue_name_for() {  # queue_name_for <make-and-model>
+  local ascii base name n=2
+  ascii=$(LC_ALL=C.UTF-8 iconv -f UTF-8 -t ASCII//TRANSLIT <<<"$1" 2>/dev/null) || ascii=$1  # "É" -> "E"
+  base=$(LC_ALL=C sed -E -e 's/[[:space:]]+series[[:space:]]*$//I' -e 's/[^A-Za-z0-9]+/_/g' -e 's/^_+|_+$//g' <<<"$ascii")
+  base=${base:0:60}; base=${base:-Printer}
+  name=$base
+  while lpstat -p "$name" >/dev/null 2>&1; do name=${base}_$n; n=$((n + 1)); done
+  printf '%s' "$name"
+}
+
+# The make and model an ipp-usb printer reports over IPP (needs ipptool, from cups-ipp-utils).
+ippusb_model() {  # ippusb_model <uri>
+  command -v ipptool >/dev/null || return 0
+  { timeout 20 ipptool -T 10 -tv "$1" get-printer-attributes.test 2>/dev/null || true; } |
+    sed -n '/^[[:space:]]*printer-make-and-model (/{s/^[^=]*= //p;q}'
+}
+
+add_queue() {  # add_queue <queue> <uri> <description> <lpadmin driver args...>
+  local name=$1 uri=$2 desc=$3 err; shift 3
   # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue.
-  if err=$(lpadmin -p "$QUEUE" -E -v "$uri" "$@" \
+  if err=$(lpadmin -p "$name" -E -v "$uri" -D "$desc" "$@" \
              -o printer-is-shared=true -o printer-error-policy=retry-job 2>&1); then
-    lpadmin -d "$QUEUE"
     return 0
   fi
   info "  $(grep -vi deprecated <<<"$err" | tail -n 1)"
-  lpadmin -x "$QUEUE" 2>/dev/null || true  # a failed lpadmin can leave a half-made queue behind
+  lpadmin -x "$name" 2>/dev/null || true  # a failed lpadmin can leave a half-made queue behind
   return 1
 }
 
-setup_printer() {
-  say "Setting up the USB printer"
-  if lpstat -p "$QUEUE" >/dev/null 2>&1; then
-    if (( RESET_PRINTER )); then
-      lpadmin -x "$QUEUE"
-    else
-      info "Queue '$QUEUE' already exists (re-run with --reset-printer to detect it again)."
-      return 0
-    fi
+# For a printer that already has a queue: leave it as it is (devices already use its address),
+# but give a queue from an older version of this script, named "USB_Printer" and described by
+# that same name, the printer's real name to show on the web page and on phones.
+already_set_up() {  # already_set_up <queue> <make-and-model>
+  local desc
+  desc=$(queue_description "$1")
+  if [[ ( -z $desc || $desc == "$1" ) && -n $2 && $2 != *://* ]] && lpadmin -p "$1" -D "$2" 2>/dev/null; then
+    desc=$2
+  fi
+  info "Already set up: ${desc:-$1} (queue '$1')"
+}
+
+# Picks a driver for one USB printer and creates its queue. Returns non-zero if it cannot.
+setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
+  local uri=$1 did=$2 mm=$3 ppd name _
+  info "Found: ${mm:-$uri}"
+  # The printer maker's own driver: HP's comes with the distribution, Canon's from Canon.
+  if is_hp "$did" "$mm" && ! hp_driver_installed; then
+    install_hp_driver || true
+  fi
+  ppd=$(pick_driver "$did" "$mm")
+  if [[ -z $ppd ]] && is_canon "$did" "$mm" && ! canon_driver_installed && install_canon_driver; then
+    for _ in 1 2 3; do  # CUPS has just been restarted by the driver package
+      ppd=$(pick_driver "$did" "$mm")
+      [[ -n $ppd ]] && break
+      sleep 2
+    done
+  fi
+  if [[ -z $ppd ]]; then
+    warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
+    explain_no_driver "$did" "$mm"
+    return 1
+  fi
+  name=$(queue_name_for "${mm:-USB printer}")
+  if add_queue "$name" "$uri" "${mm:-$name}" -m "$ppd"; then
+    info "Added '$name' using $(driver_label "$ppd")"
+    return 0
+  fi
+  warn "Could not set up '${mm:-$uri}' with driver $ppd"
+  return 1
+}
+
+# Sets up every USB printer that is plugged in and switched on. Printers that are set up
+# already are left alone, so running this again only adds new ones.
+setup_printers() {
+  say "Setting up the USB printers"
+  local name uri did mm key first connected=0 _
+  if (( RESET_PRINTER )); then
+    while IFS=$'\x1f' read -r name uri; do
+      [[ -n $name ]] || continue
+      lpadmin -x "$name" && info "Removed '$name'; it is set up again below if it is connected."
+    done < <(usb_queues)
   fi
 
   # Printer was already plugged in before ipp-usb existed: replay the "add" event of USB printers
@@ -303,78 +426,95 @@ setup_printer() {
     udevadm trigger --action=add --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:0701*' 2>/dev/null || true
   }
 
-  info "Looking for a USB printer (make sure it is plugged in and switched on)..."
-  local _ uris devices
+  info "Looking for USB printers (make sure they are plugged in and switched on)..."
+  local uris devices
   for _ in $(seq 1 15); do
     uris=$(ippusb_uris); devices=$(usb_devices)
     [[ -n $uris || -n $devices ]] && break
     sleep 1
   done
 
-  local uri
+  local -A queue_of=() driverless=()
+  while IFS=$'\x1f' read -r name uri; do
+    [[ -n $name ]] && queue_of[$uri]=$name
+  done < <(usb_queues)
+
+  # Printers that speak IPP over USB need no driver. CUPS' USB backend lists them a second time;
+  # their models are remembered so that second listing is skipped below.
   while IFS= read -r uri; do
     [[ -n $uri ]] || continue
-    if add_queue "$uri" -m everywhere; then
-      info "Added '$QUEUE' using driverless printing ($uri)"
-      return 0
+    connected=1
+    mm=$(ippusb_model "$uri")
+    key=$(norm_model "$mm")
+    [[ -n $key ]] && driverless[$key]=1  # (an empty key is an error for bash)
+    if [[ -n ${queue_of[$uri]:-} ]]; then
+      already_set_up "${queue_of[$uri]}" "$mm"
+      continue
+    fi
+    name=$(queue_name_for "${mm:-USB printer}")
+    if add_queue "$name" "$uri" "${mm:-$name}" -m everywhere; then
+      info "Added '$name'${mm:+ ($mm)} using driverless printing"
+    else
+      warn "Could not set up the driverless printer at $uri"
     fi
   done <<<"$uris"
 
-  local did mm ppd
   while IFS=$'\x1f' read -r uri did mm; do
     [[ -n $uri ]] || continue
-    info "Found: ${mm:-$uri}"
-    ppd=$(pick_driver "$did" "$mm")
-    if [[ -z $ppd ]] && is_canon "$did" "$mm" && ! canon_driver_installed && install_canon_driver; then
-      for _ in 1 2 3; do  # CUPS has just been restarted by the driver package
-        ppd=$(pick_driver "$did" "$mm")
-        [[ -n $ppd ]] && break
-        sleep 2
-      done
+    key=$(norm_model "$mm")
+    [[ -n $key && -n ${driverless[$key]:-} ]] && continue
+    connected=1
+    if [[ -n ${queue_of[$uri]:-} ]]; then
+      already_set_up "${queue_of[$uri]}" "$mm"
+    else
+      setup_usb_printer "$uri" "$did" "$mm" || true
     fi
-    if [[ -z $ppd ]]; then
-      warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
-      explain_no_driver "$did" "$mm"
-      continue
-    fi
-    if add_queue "$uri" -m "$ppd"; then
-      info "Added '$QUEUE' using driver $ppd"
-      return 0
-    fi
-    warn "Could not create the queue with driver $ppd"
   done <<<"$devices"
 
-  warn "No USB printer was set up. Plug it in, switch it on, then run: sudo bash install.sh"
-  return 1
+  first=$(usb_queues | awk -F '\037' 'NR == 1 { print $1 }')
+  if [[ -z $first ]]; then
+    warn "No USB printer was set up. Plug it in, switch it on, then run: sudo bash install.sh"
+    return 1
+  fi
+  # The default printer is used for jobs that do not name one.
+  LC_ALL=C lpstat -d 2>/dev/null | grep -q "system default destination:" || lpadmin -d "$first"
+  (( connected )) || warn "No USB printer is connected right now; the printers set up earlier are kept."
 }
 
 # ------------------------------------------------------------------ 3. LAN sharing
-# Makes CUPS listen on the network and advertise the printer over mDNS/DNS-SD (this is what
+# Makes CUPS listen on the network and advertise the printers over mDNS/DNS-SD (this is what
 # iPhones, Android, macOS, Windows 10+ and Linux look for). CUPS only accepts connections from
 # the local subnet ("@LOCAL"), only allows printing, and keeps administration local to this machine.
-share_printer() {
-  say "Sharing the printer on your network"
+share_printers() {
+  say "Sharing the printers on your network"
   systemctl enable --now avahi-daemon 2>/dev/null ||
-    warn "avahi-daemon is not running: devices will not find the printer by themselves (they can still add it by address)"
-  local have_queue=0 shared=0 _
-  lpstat -p "$QUEUE" >/dev/null 2>&1 && have_queue=1   # check now: CUPS restarts below
+    warn "avahi-daemon is not running: devices will not find the printers by themselves (they can still add them by address)"
+  local name uri queue ok _ queues=() shared=()
+  while IFS=$'\x1f' read -r name uri; do  # read now: CUPS restarts below
+    [[ -n $name ]] && queues+=("$name")
+  done < <(usb_queues)
   cupsctl --share-printers
   # CUPS restarts itself to apply that, a moment after cupsctl returns. Let it go down first,
   # then retry: a command sent mid-restart fails.
   sleep 2
   wait_for_cups
-  if (( have_queue )); then
+  for queue in ${queues[@]+"${queues[@]}"}; do
+    ok=0
     for _ in $(seq 1 10); do
-      if lpadmin -p "$QUEUE" -o printer-is-shared=true 2>/dev/null; then shared=1; break; fi
+      if lpadmin -p "$queue" -o printer-is-shared=true 2>/dev/null; then ok=1; break; fi
       sleep 1
     done
-    if (( shared )); then
-      info "'$QUEUE' is shared: anyone on your local network can print to it"
+    if (( ok )); then
+      shared+=("$(queue_description "$queue")")
     else
-      warn "Could not mark '$QUEUE' as shared. Run: sudo lpadmin -p $QUEUE -o printer-is-shared=true"
+      warn "Could not share '$queue'. Run: sudo lpadmin -p $queue -o printer-is-shared=true"
     fi
+  done
+  if (( ${#shared[@]} )); then
+    info "Shared on your local network (anyone on it can print to these):"
+    for name in "${shared[@]}"; do info "    $name"; done
   else
-    info "Sharing is on; '$QUEUE' will be shared as soon as the printer is set up"
+    info "Sharing is on; printers are shared as soon as they are set up"
   fi
   if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
     ufw allow 631/tcp >/dev/null && ufw allow 5353/udp >/dev/null && info "Opened ports 631/tcp and 5353/udp in ufw"
@@ -415,7 +555,7 @@ Wants=cups.service
 
 [Service]
 User=$SERVICE_USER
-Environment=PORT=$PORT PRINTER_NAME=$QUEUE
+Environment=PORT=$PORT
 ExecStart=/usr/bin/python3 $INSTALL_DIR/app.py
 Restart=on-failure
 RestartSec=3
@@ -465,7 +605,7 @@ main() {
   while [[ $# -gt 0 ]]; do
     case $1 in
       --office) OFFICE=1 ;;
-      --reset-printer) RESET_PRINTER=1 ;;
+      --reset-printer|--reset-printers) RESET_PRINTER=1 ;;
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
@@ -489,8 +629,8 @@ main() {
 
   install_packages
   start_cups
-  printer_ok=1; setup_printer || printer_ok=0
-  share_printer
+  printer_ok=1; setup_printers || printer_ok=0
+  share_printers
   install_app
   setup_scanner
 
@@ -504,10 +644,14 @@ main() {
   else
     warn "The web app did not respond. Check: journalctl -u $APP -n 50"
   fi
-  info ""
-  info "Or add it as a normal network printer on your devices (phones usually find it by themselves):"
-  info "    Mac / Linux / Android:  ipp://${ip:-$host}:631/printers/$QUEUE"
-  info "    Windows:                http://${ip:-$host}:631/printers/$QUEUE"
+  local name uri
+  while IFS=$'\x1f' read -r name uri; do
+    [[ -n $name ]] || continue
+    info ""
+    info "$(queue_description "$name") - add it as a network printer on your devices (phones find it by themselves):"
+    info "    Mac / Linux / Android:  ipp://${ip:-$host}:631/printers/$name"
+    info "    Windows:                http://${ip:-$host}:631/printers/$name"
+  done < <(usb_queues)
   (( printer_ok )) || warn "No printer is set up yet, so printing will not work until it is (see above)."
 }
 
@@ -554,16 +698,17 @@ write_app() {
 #!/usr/bin/env python3
 """USB Wi-Fi print server.
 
-Open the page from any device on the LAN, pick a file, and it is printed on the
-USB printer attached to this machine. Printing itself is done by CUPS (`lp`);
-this app is only the upload form and a status view. If the machine has a scanner
-(SANE's `scanimage`), the page can also scan pages and save them as JPG or PDF.
+Open the page from any device on the LAN, pick one of the printers attached to this machine
+and a file, and it is printed. Printing itself is done by CUPS (`lp`); this app is only the
+upload form and a status view. If the machine has a scanner (SANE's `scanimage`), the page can
+also scan pages and save them as JPG or PDF.
 """
 import io
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -580,7 +725,6 @@ except ImportError:  # scanning needs Pillow; printing does not
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "9080"))
-PRINTER_NAME = os.environ.get("PRINTER_NAME", "USB_Printer")
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "100"))
 
 # Formats CUPS can print on its own (pdf, postscript, plain text, common images).
@@ -596,6 +740,17 @@ SIDES = {
     "long": "two-sided-long-edge",
     "short": "two-sided-short-edge",
 }
+COLOR_MODES = {"color": "color", "mono": "monochrome"}  # CUPS maps these to the driver's own setting
+
+# Bits of CUPS' printer-type value (CUPS_PRINTER_COLOR and CUPS_PRINTER_DUPLEX in cups.h). CUPS
+# sets them from the printer's driver, so they say what the driver offers.
+COLOR_BIT, DUPLEX_BIT = 0x8, 0x10
+DETAILS_TTL = 60  # seconds a printer's abilities are cached; they only change with its driver
+
+# Progress messages from the print filters. Worth showing while a printer is busy, but not as
+# the "last message" of an idle printer (only real problems are, e.g. "universal filter failed").
+ROUTINE_MESSAGE = re.compile(r"exited with no errors|^ready to print|^sending data|^waiting for|^connected to|"
+                             r"^printing page|^rendering|completed", re.I)
 
 # Plain-English versions of the CUPS printer-state-reasons worth telling people about.
 ALERTS = {
@@ -612,8 +767,9 @@ ALERTS = {
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_UPLOAD_MB + 1) * 1024 * 1024
 
-recent_jobs = deque(maxlen=15)  # newest first: {id, name, copies, time}
+recent_jobs = deque(maxlen=20)  # newest first: {id, printer, name, copies, time[, cancelled]}
 office_lock = threading.Lock()  # LibreOffice does not like concurrent runs
+details_cache = {}              # queue name -> (time fetched, {"color": bool, "duplex": bool})
 
 
 def run(cmd, timeout=30, **kwargs):
@@ -622,31 +778,64 @@ def run(cmd, timeout=30, **kwargs):
 
 
 def get_printers():
-    """Return {name: {state, detail}} for every CUPS queue, or {} if CUPS is unavailable."""
+    """Every CUPS queue as {name: {state, detail, info}}, and the name of the default one.
+
+    "info" is the printer's description, e.g. "HP Ink Tank 310 series". Returns ({}, None) if
+    CUPS is unavailable.
+    """
     try:
-        out = run(["lpstat", "-l", "-p"]).stdout
+        out = run(["lpstat", "-l", "-d", "-p"]).stdout
     except (OSError, subprocess.SubprocessError):
-        return {}
-    printers, current, expect_reason = {}, None, False
+        return {}, None
+    printers, current, expect_reason, default = {}, None, False, None
     for line in out.splitlines():
+        m = re.match(r"system default destination: (\S+)", line)
+        if m:
+            default = m.group(1)
+            continue
         m = re.match(r"printer (\S+) (.*)", line)
         if m:
             name, rest = m.groups()
             state = "printing" if rest.startswith("now printing") else \
                     "idle" if rest.startswith("is idle") else "stopped"
-            current = printers[name] = {"state": state, "detail": ""}
+            current = printers[name] = {"state": state, "detail": "", "info": name}
             expect_reason = True
         elif current is None:
             continue
         elif expect_reason:
             expect_reason = False  # CUPS puts the printer's last message right after the header line
             message = line.strip()
-            if line.startswith("\t") and message != "Form mounted:":
-                current["detail"] = message if current["state"] == "stopped" else "Last message: " + message
+            if not line.startswith("\t") or message == "Form mounted:":
+                continue
+            if current["state"] != "idle":
+                current["detail"] = message  # why it is stopped, or how far the job has got
+            elif not ROUTINE_MESSAGE.search(message):
+                current["detail"] = "Last message: " + message
+        elif line.strip().startswith("Description:"):
+            current["info"] = line.split(":", 1)[1].strip() or current["info"]
         elif line.strip().startswith("Alerts:") and not current["detail"]:
             reasons = [r.strip() for r in line.split(":", 1)[1].split(",")]
             current["detail"] = describe_alerts(reasons)
-    return printers
+    return printers, default
+
+
+def printer_details(name):
+    """Whether the printer's driver offers color and two-sided printing (cached)."""
+    now = time.time()
+    cached = details_cache.get(name)
+    if cached and now - cached[0] < DETAILS_TTL:
+        return cached[1]
+    details = {"color": False, "duplex": False}
+    try:
+        # Only the number is read: lpoptions does not escape quotes in the other values.
+        m = re.search(r"(?:^|\s)printer-type=(\d+)", run(["lpoptions", "-p", name]).stdout)
+        if m:
+            ptype = int(m.group(1))
+            details = {"color": bool(ptype & COLOR_BIT), "duplex": bool(ptype & DUPLEX_BIT)}
+    except (OSError, subprocess.SubprocessError):
+        pass
+    details_cache[name] = (now, details)
+    return details
 
 
 def describe_alerts(reasons):
@@ -661,24 +850,10 @@ def describe_alerts(reasons):
     return ", ".join(messages)
 
 
-def pick_printer(printers):
-    if not printers:
-        return None
-    if PRINTER_NAME in printers:
-        return PRINTER_NAME
+def active_job_ids():
+    """IDs of the jobs, on any printer, that are not finished yet (CUPS job IDs are unique)."""
     try:
-        out = run(["lpstat", "-d"]).stdout
-    except (OSError, subprocess.SubprocessError):
-        out = ""
-    m = re.search(r"destination: (\S+)", out)
-    if m and m.group(1) in printers:
-        return m.group(1)
-    return next(iter(printers))
-
-
-def active_job_ids(printer):
-    try:
-        out = run(["lpstat", "-W", "not-completed", "-o", printer]).stdout
+        out = run(["lpstat", "-W", "not-completed", "-o"]).stdout
     except (OSError, subprocess.SubprocessError):
         return set()
     return {int(m.group(1)) for m in re.finditer(r"^\S+-(\d+)\s", out, re.M)}
@@ -698,12 +873,14 @@ def to_pdf(src, outdir):
     return pdf
 
 
-def submit(printer, path, title, copies, pages, sides):
+def submit(printer, path, title, copies, pages, sides, color):
     cmd = ["lp", "-d", printer, "-n", str(copies), "-t", title]
     if pages:
         cmd += ["-P", pages]
     if sides:
         cmd += ["-o", "sides=" + sides]
+    if color:
+        cmd += ["-o", "print-color-mode=" + color]
     r = run(cmd + [path])
     m = re.search(r"request id is \S+-(\d+)", r.stdout)
     if r.returncode != 0 or not m:
@@ -858,15 +1035,14 @@ def index():
 
 @app.route("/api/status")
 def api_status():
-    printers = get_printers()
-    name = pick_printer(printers)
-    if name is None:
-        printer = {"name": None, "state": "missing",
-                   "detail": "No printer set up yet. Plug it in, switch it on and re-run install.sh."}
-    else:
-        printer = {"name": name, **printers[name]}
-    active = active_job_ids(name) if name else set()
-    jobs = [{**j, "status": "printing" if j["id"] in active else "sent"} for j in recent_jobs]
+    printers, default = get_printers()
+    plist = [{"name": name, "info": p["info"], "state": p["state"], "detail": p["detail"],
+              "default": name == default, **printer_details(name)} for name, p in printers.items()]
+    plist.sort(key=lambda p: (not p["default"], p["info"].lower()))  # default first, then by name
+    active = active_job_ids() if printers else set()
+    jobs = [{**j, "printer_info": printers[j["printer"]]["info"] if j["printer"] in printers else j["printer"],
+             "status": "cancelled" if j.get("cancelled") else "printing" if j["id"] in active else "sent"}
+            for j in recent_jobs]
     maybe_search_scanners()
     scan = {
         "enabled": SCAN_ENABLED,
@@ -876,15 +1052,19 @@ def api_status():
                       "modes": [[m, MODE_LABELS[m]] for m in ((s["options"] or {}).get("modes") or [])],
                       "dpis": (s["options"] or {}).get("dpis") or []} for s in scanners["list"]],
     }
-    return jsonify(printer=printer, jobs=jobs, types=sorted(ALLOWED_TYPES), office=bool(SOFFICE),
-                   max_mb=MAX_UPLOAD_MB, scan=scan)
+    return jsonify(printers=plist, jobs=jobs, types=sorted(ALLOWED_TYPES), office=bool(SOFFICE),
+                   max_mb=MAX_UPLOAD_MB, scan=scan, host=socket.gethostname())
 
 
 @app.route("/api/print", methods=["POST"])
 def api_print():
-    name = pick_printer(get_printers())
-    if name is None:
+    printers, default = get_printers()
+    if not printers:
         return jsonify(error="No printer is set up on this machine."), 503
+    name = request.form.get("printer") or default or next(iter(printers))
+    if name not in printers:
+        return jsonify(error="That printer is not available any more. Reload the page."), 400
+    details = printer_details(name)
 
     uploads = [f for f in request.files.getlist("files") if f.filename]
     if not uploads:
@@ -897,7 +1077,9 @@ def api_print():
     pages = request.form.get("pages", "").replace(" ", "")
     if pages and not PAGES_RE.match(pages):
         return jsonify(error="Pages must look like 1-3,5."), 400
-    sides = SIDES.get(request.form.get("sides", "one"))
+    # Only what the printer's driver offers: anything else is ignored rather than sent to it.
+    sides = SIDES.get(request.form.get("sides", "one")) if details["duplex"] else None
+    color = COLOR_MODES.get(request.form.get("color", "")) if details["color"] else None
 
     results = []
     for upload in uploads:
@@ -914,11 +1096,11 @@ def api_print():
             try:
                 if ext in OFFICE_TYPES:
                     path = to_pdf(path, tmp)
-                job_id = submit(name, path, secure_filename(original) or "upload", copies, pages, sides)
+                job_id = submit(name, path, secure_filename(original) or "upload", copies, pages, sides, color)
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 results.append({"name": original, "ok": False, "error": str(exc)})
                 continue
-        recent_jobs.appendleft({"id": job_id, "name": original, "copies": copies,
+        recent_jobs.appendleft({"id": job_id, "printer": name, "name": original, "copies": copies,
                                 "time": time.strftime("%H:%M:%S")})
         results.append({"name": original, "ok": True, "job": job_id})
     return jsonify(results=results)
@@ -926,12 +1108,13 @@ def api_print():
 
 @app.route("/api/cancel/<int:job_id>", methods=["POST"])
 def api_cancel(job_id):
-    name = pick_printer(get_printers())
-    if name is None or job_id not in {j["id"] for j in recent_jobs}:
+    job = next((j for j in recent_jobs if j["id"] == job_id), None)  # only jobs sent from this page
+    if job is None:
         return jsonify(error="Unknown job."), 404
-    r = run(["cancel", f"{name}-{job_id}"])
+    r = run(["cancel", "%s-%d" % (job["printer"], job_id)])
     if r.returncode != 0:
         return jsonify(error=(r.stderr or "Could not cancel the job.").strip()), 500
+    job["cancelled"] = True
     return jsonify(ok=True)
 
 
@@ -1026,7 +1209,7 @@ def too_large(_):
 if __name__ == "__main__":
     from waitress import serve
 
-    print(f"Print server listening on http://0.0.0.0:{PORT}  (printer queue: {PRINTER_NAME})", flush=True)
+    print(f"Print server listening on http://0.0.0.0:{PORT}", flush=True)
     serve(app, host="0.0.0.0", port=PORT, threads=8, max_request_body_size=(MAX_UPLOAD_MB + 2) * 1024 * 1024)
 __APP_PY__
   cat >"$INSTALL_DIR/index.html" <<'__INDEX_HTML__'
@@ -1035,216 +1218,567 @@ __APP_PY__
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Print Server</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M11 13V7h10v6M9 13h14a2 2 0 0 1 2 2v6H7v-6a2 2 0 0 1 2-2zM11 19h10v6H11z' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E">
 <style>
   :root {
-    --bg: #f4f5f7; --card: #fff; --text: #1d2330; --muted: #667085; --line: #d9dde5;
-    --accent: #2563eb; --accent-text: #fff; --ok: #16a34a; --warn: #d97706; --bad: #dc2626;
+    --bg: #f4f6f8; --surface: #ffffff; --surface-2: #f8fafc; --hover: #f1f5f9;
+    --text: #0f172a; --text-2: #334155; --muted: #64748b; --line: #e2e8f0; --line-2: #cbd5e1;
+    --accent: #2563eb; --accent-hover: #1d4ed8; --accent-text: #ffffff;
+    --accent-soft: #eff6ff; --accent-ring: rgba(37, 99, 235, .25);
+    --ok: #16a34a; --ok-soft: #f0fdf4; --ok-text: #15803d;
+    --warn: #d97706; --warn-soft: #fffbeb; --warn-text: #b45309;
+    --bad: #dc2626; --bad-soft: #fef2f2; --bad-text: #b91c1c;
+    --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 1px 3px rgba(15, 23, 42, .06);
+    --radius: 14px; --radius-sm: 10px;
   }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #11141b; --card: #1a1f2a; --text: #e8ebf2; --muted: #98a2b3; --line: #2d3443; --accent: #3b82f6; }
+    :root {
+      --bg: #0b0f17; --surface: #111827; --surface-2: #0f1623; --hover: #182131;
+      --text: #e5e9f0; --text-2: #c5ccd8; --muted: #8b95a7; --line: #1f2937; --line-2: #334155;
+      --accent: #3b82f6; --accent-hover: #60a5fa; --accent-soft: rgba(59, 130, 246, .12); --accent-ring: rgba(59, 130, 246, .35);
+      --ok-soft: rgba(22, 163, 74, .15); --ok-text: #4ade80;
+      --warn-soft: rgba(217, 119, 6, .15); --warn-text: #fbbf24;
+      --bad-soft: rgba(220, 38, 38, .15); --bad-text: #f87171;
+      --shadow: none;
+    }
   }
   * { box-sizing: border-box; }
-  [hidden] { display: none !important; }  /* also for elements styled display:flex */
-  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
-  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 48px; }
-  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
-  h1 { font-size: 1.35rem; margin: 0; }
-  h2 { font-size: 1rem; margin: 0 0 10px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-bottom: 16px; }
-  .pill { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; padding: 4px 12px;
-          border-radius: 999px; border: 1px solid var(--line); background: var(--card); white-space: nowrap; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
-  .idle .dot { background: var(--ok); } .printing .dot { background: var(--warn); }
-  .stopped .dot, .missing .dot { background: var(--bad); }
-  #printer-detail { color: var(--bad); font-size: .9rem; margin: -8px 0 12px; }
-  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 28px 12px; text-align: center;
-          cursor: pointer; color: var(--muted); transition: border-color .15s, background .15s; }
-  #drop.over, #drop:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); }
-  #drop strong { color: var(--text); }
-  #drop small { display: block; margin-top: 4px; }
-  ul { list-style: none; margin: 0; padding: 0; }
-  #files li, #jobs li { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
-  #files li:first-child, #jobs li:first-child { border-top: 0; }
-  .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .meta { color: var(--muted); font-size: .85rem; white-space: nowrap; }
-  .options { display: flex; flex-wrap: wrap; gap: 12px; margin: 14px 0; }
-  label { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; color: var(--muted); }
-  input, select { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line);
-                  border-radius: 8px; padding: 8px 10px; }
-  input[type=number] { width: 5.5em; } input[type=text] { width: 11em; }
-  button { font: inherit; border: 0; border-radius: 8px; padding: 10px 18px; cursor: pointer;
-           background: var(--accent); color: var(--accent-text); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  button.link { background: none; color: var(--bad); padding: 4px 8px; }
-  progress { width: 100%; height: 8px; margin-top: 12px; display: none; }
-  #msg { margin-top: 12px; font-size: .95rem; min-height: 1.4em; }
-  .ok { color: var(--ok); } .err { color: var(--bad); }
-  .empty { color: var(--muted); }
-  .hint { color: var(--muted); font-size: .9rem; margin: 0 0 10px; }
-  .addr { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
-  .addr .label { width: 6.5em; color: var(--muted); font-size: .85rem; flex: none; }
-  code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--bg); border: 1px solid var(--line);
-         border-radius: 8px; padding: 6px 10px; font-size: .85rem; }
-  button.small { padding: 6px 12px; font-size: .85rem; background: var(--bg); color: var(--text); border: 1px solid var(--line); }
-  #scan-msg { margin-top: 12px; font-size: .95rem; min-height: 1.4em; }
-  #scan-pages { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
-  #scan-pages:not(:empty) { margin-top: 14px; }
-  #scan-pages li { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--bg); }
-  #scan-pages img { display: block; width: 100%; aspect-ratio: 210 / 297; object-fit: contain; background: #fff; }
-  #scan-pages .bar { display: flex; align-items: center; gap: 6px; padding: 2px 4px 2px 8px; font-size: .8rem; color: var(--muted); }
-  #scan-pages .bar span { flex: 1; }
-  #scan-pages a { color: var(--accent); text-decoration: none; }
-  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+  [hidden] { display: none !important; }  /* also for elements styled display:flex/grid */
+  html { -webkit-text-size-adjust: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+         -webkit-font-smoothing: antialiased; }
+  button, input, select { font: inherit; color: inherit; }
+  .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
+  .icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
+          stroke-linecap: round; stroke-linejoin: round; }
+
+  /* top bar */
+  .topbar { position: sticky; top: 0; z-index: 10; border-bottom: 1px solid var(--line);
+            background: color-mix(in srgb, var(--surface) 90%, transparent); backdrop-filter: saturate(1.4) blur(10px); }
+  .topbar-inner { max-width: 1120px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center;
+                  justify-content: space-between; gap: 16px; }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .logo { width: 36px; height: 36px; border-radius: 10px; background: var(--accent); color: #fff;
+          display: grid; place-items: center; flex: none; }
+  .brand-name { font-weight: 650; font-size: 16px; letter-spacing: -.01em; line-height: 1.25; }
+  .brand-sub { color: var(--muted); font-size: 13px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .is-ok .dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .is-warn .dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
+  .is-bad .dot { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+
+  /* layout */
+  .layout { max-width: 1120px; margin: 0 auto; padding: 24px 20px 56px; display: grid; gap: 20px;
+            grid-template-columns: minmax(0, 1fr); }
+  .col-main, .col-side { display: grid; gap: 20px; min-width: 0; align-content: start; }
+  @media (min-width: 960px) {
+    .layout { grid-template-columns: minmax(0, 1fr) 360px; align-items: start; }
+  }
+
+  /* cards */
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
+          box-shadow: var(--shadow); padding: 20px; min-width: 0; }
+  .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .card-head h2 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
+  .card-meta { color: var(--muted); font-size: 13px; text-align: right; min-width: 0;
+               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card-meta strong { color: var(--text-2); font-weight: 600; }
+  .card-text { color: var(--muted); font-size: 14px; margin: -6px 0 14px; }
+  .empty { color: var(--muted); font-size: 14px; padding: 18px; text-align: center;
+           border: 1px dashed var(--line-2); border-radius: var(--radius-sm); margin: 0; }
+
+  /* printers */
+  .printer-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
+  .printer { position: relative; display: flex; gap: 12px; padding: 14px; cursor: pointer;
+             border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
+             transition: border-color .15s, background-color .15s, box-shadow .15s; }
+  .printer:hover { border-color: var(--line-2); background: var(--hover); }
+  .printer input { position: absolute; opacity: 0; pointer-events: none; }
+  .printer.is-selected { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+  .printer:has(input:focus-visible) { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 4px var(--accent-ring); }
+  .printer-icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; flex: none;
+                  background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); }
+  .printer.is-selected .printer-icon { color: var(--accent); }
+  .printer-body { flex: 1; min-width: 0; display: grid; gap: 5px; }
+  .printer-name { font-weight: 600; padding-right: 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .printer-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 20px; padding: 0 8px;
+         border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
+  .swatch { width: 10px; height: 10px; border-radius: 50%; background: conic-gradient(#06b6d4, #ec4899, #facc15, #06b6d4); }
+  .swatch.mono { background: var(--text-2); }
+  .printer-status { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
+  .printer-detail { font-size: 12.5px; line-height: 1.4; color: var(--warn-text); }
+  .printer.is-bad .printer-detail { color: var(--bad-text); }
+  .check { position: absolute; top: 12px; right: 12px; width: 20px; height: 20px; border-radius: 50%;
+           border: 1.5px solid var(--line-2); background: var(--surface); color: transparent; display: grid; place-items: center; }
+  .check .icon { width: 12px; height: 12px; stroke-width: 3; }
+  .printer.is-selected .check { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+  /* upload */
+  .dropzone { display: grid; justify-items: center; gap: 6px; text-align: center; padding: 28px 16px; cursor: pointer;
+              border: 1.5px dashed var(--line-2); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted);
+              transition: border-color .15s, background-color .15s; }
+  .dropzone:hover, .dropzone.is-over { border-color: var(--accent); background: var(--accent-soft); }
+  .dropzone:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+  .drop-icon { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 4px;
+               background: var(--surface); border: 1px solid var(--line); color: var(--accent); }
+  .dropzone strong { color: var(--accent); font-weight: 600; }
+  .dropzone small { font-size: 12.5px; }
+  .file-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
+  .file-list:empty { display: none; }
+  .file { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px;
+          border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+  .file > .icon { color: var(--muted); }
+  .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file-size { color: var(--muted); font-size: 13px; white-space: nowrap; }
+
+  /* form fields */
+  .fields { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 18px; }
+  .field { display: grid; gap: 6px; min-width: 0; align-content: start; }
+  .field-copies { width: 110px; }
+  .field-pages { width: 170px; }
+  .field-sides { width: 230px; }
+  .field-label { font-size: 13px; font-weight: 500; color: var(--text-2); }
+  .field input, .field select { width: 100%; height: 40px; padding: 0 12px; border: 1px solid var(--line-2);
+                                border-radius: 10px; background: var(--surface); color: var(--text);
+                                transition: border-color .15s, box-shadow .15s; }
+  .field input::placeholder { color: var(--muted); }
+  .field input:focus, .field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+  .segmented { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; padding: 3px; height: 40px;
+               background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 10px; }
+  .segmented label, .segmented button { position: relative; display: grid; place-items: center; padding: 0 12px; border: 0;
+               border-radius: 7px; background: transparent; font-size: 13.5px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
+  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
+  .segmented .is-checked { background: var(--surface); color: var(--text); font-weight: 600;
+                           box-shadow: 0 1px 2px rgba(15, 23, 42, .12), 0 0 0 1px var(--line); }
+  .segmented label:has(input:focus-visible), .segmented button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+
+  /* buttons */
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 18px;
+         border-radius: 10px; border: 1px solid transparent; font-weight: 600; font-size: 14.5px; cursor: pointer;
+         white-space: nowrap; transition: background-color .15s, border-color .15s, box-shadow .15s; }
+  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); color: var(--accent-text); }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-secondary { background: var(--surface); border-color: var(--line-2); color: var(--text); }
+  .btn-secondary:hover:not(:disabled) { background: var(--hover); }
+  .btn-sm { height: 34px; padding: 0 12px; font-size: 13px; }
+  .btn-sm .icon { width: 16px; height: 16px; }
+  .icon-btn { width: 32px; height: 32px; display: grid; place-items: center; flex: none; border: 0; border-radius: 8px;
+              background: transparent; color: var(--muted); cursor: pointer; }
+  .icon-btn:hover { background: var(--hover); color: var(--bad-text); }
+  .icon-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+  .icon-btn .icon { width: 16px; height: 16px; }
+  .link-btn { border: 0; background: none; padding: 0; font-size: 12.5px; font-weight: 600; color: var(--bad-text); cursor: pointer; }
+  .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 20px; }
+  .actions .btn-primary { min-width: 150px; }
+
+  /* feedback */
+  .progress { height: 6px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
+  .progress-bar { width: 0; height: 100%; background: var(--accent); transition: width .2s; }
+  .notice { margin-top: 14px; padding: 10px 12px; border-radius: 10px; font-size: 14px; white-space: pre-line;
+            background: var(--surface-2); color: var(--text-2); }
+  .notice.is-ok { background: var(--ok-soft); color: var(--ok-text); }
+  .notice.is-bad { background: var(--bad-soft); color: var(--bad-text); }
+
+  /* jobs */
+  .job-list { list-style: none; margin: 0; padding: 0; }
+  .job { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
+  .job:first-child { border-top: 0; padding-top: 0; }
+  .job-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; flex: none;
+              background: var(--surface-2); border: 1px solid var(--line); color: var(--muted); }
+  .job-icon .icon { width: 17px; height: 17px; }
+  .job-main { flex: 1; min-width: 0; display: grid; }
+  .job-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-meta { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-side { display: grid; justify-items: end; gap: 2px; }
+  .pill { font-size: 12px; font-weight: 600; line-height: 20px; padding: 0 8px; border-radius: 999px; white-space: nowrap; }
+  .pill.is-warn { background: var(--warn-soft); color: var(--warn-text); }
+  .pill.is-ok { background: var(--ok-soft); color: var(--ok-text); }
+  .pill.is-off { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); line-height: 18px; }
+  .empty-line { color: var(--muted); font-size: 14px; }
+
+  /* addresses */
+  .addr-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 14px; }
+  .addr-name { font-size: 13px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
+  .addr-row { display: flex; gap: 8px; align-items: center; }
+  .addr-row code { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
+                   font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+
+  /* scanning */
+  .scan-pages { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 12px;
+                grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+  .scan-pages:empty { display: none; }
+  .scan-page { border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: var(--surface-2); }
+  .scan-page img { display: block; width: 100%; aspect-ratio: 210 / 297; object-fit: contain; background: #fff; }
+  .scan-page-bar { display: flex; align-items: center; gap: 2px; padding: 2px 2px 2px 10px; font-size: 12.5px;
+                   color: var(--muted); border-top: 1px solid var(--line); }
+  .scan-page-bar span { flex: 1; }
+  .scan-page-bar a { color: var(--accent); font-weight: 600; text-decoration: none; padding: 4px 6px; border-radius: 6px; }
+  .scan-page-bar a:hover { background: var(--hover); }
+
+  @media (max-width: 560px) {
+    .topbar-inner { padding: 10px 16px; }
+    .conn-text { display: none; }
+    .layout { padding: 16px 16px 40px; gap: 16px; }
+    .col-main, .col-side { gap: 16px; }
+    .card { padding: 16px; }
+    .field-copies, .field-pages { width: calc(50% - 7px); }
+    .field-color, .field-sides, .field-scan { width: 100%; }
+    .segmented { display: grid; }
+    .actions .btn-primary { flex: 1; }
+  }
 </style>
 </head>
 <body>
-<main>
-  <header>
-    <h1>Print Server</h1>
-    <span id="printer" class="pill missing"><span class="dot"></span><span id="printer-text">Checking…</span></span>
-  </header>
-  <div id="printer-detail"></div>
+<svg class="sprite" aria-hidden="true">
+  <symbol id="i-printer" viewBox="0 0 24 24"><path d="M7 9V3h10v6"/><path d="M7 18H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M7 14h10v7H7z"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></symbol>
+  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M7 12h10"/></symbol>
+</svg>
 
-  <section class="card">
-    <div id="drop" tabindex="0">
-      <strong>Tap to choose files</strong> or drop them here
-      <small id="types"></small>
-    </div>
-    <input id="picker" type="file" multiple hidden>
-    <ul id="files"></ul>
-
-    <div class="options">
-      <label>Copies <input id="copies" type="number" min="1" max="99" value="1"></label>
-      <label>Pages <input id="pages" type="text" placeholder="all, or 1-3,5"></label>
-      <label>Sides
-        <select id="sides">
-          <option value="one">One-sided</option>
-          <option value="long">Two-sided (long edge)</option>
-          <option value="short">Two-sided (short edge)</option>
-        </select>
-      </label>
-    </div>
-    <button id="print" disabled>Print</button>
-    <progress id="bar" max="100" value="0"></progress>
-    <div id="msg"></div>
-  </section>
-
-  <section class="card" id="scan-card" hidden>
-    <h2>Scan</h2>
-    <p class="hint" id="scan-hint"></p>
-    <div id="scan-controls" hidden>
-      <div class="options">
-        <label id="scanner-label" hidden>Scanner <select id="scanner"></select></label>
-        <label>Quality <select id="dpi"></select></label>
-        <label id="mode-label">Color <select id="mode"></select></label>
-      </div>
-      <button id="scan">Scan page</button>
-      <div id="scan-msg"></div>
-      <ul id="scan-pages"></ul>
-      <div class="row" id="page-actions" hidden>
-        <button id="save-pdf">Save as PDF</button>
-        <button class="small" id="clear-pages">Clear</button>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="logo"><svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg></span>
+      <div>
+        <div class="brand-name">Print Server</div>
+        <div class="brand-sub" id="server-name">Print and scan from any device on this network</div>
       </div>
     </div>
-  </section>
+    <div class="conn" id="conn" role="status"><span class="dot"></span><span class="conn-text" id="conn-text">Connecting…</span></div>
+  </div>
+</header>
 
-  <section class="card" id="share" hidden>
-    <h2>Print from your computer or phone</h2>
-    <p class="hint">Phones and tablets on this network usually find the printer by themselves.
-      To add it on a computer, use one of these addresses:</p>
-    <div class="addr"><span class="label">Mac / Linux</span><code id="url-ipp"></code><button class="small" data-copy="url-ipp">Copy</button></div>
-    <div class="addr"><span class="label">Windows</span><code id="url-http"></code><button class="small" data-copy="url-http">Copy</button></div>
-  </section>
+<main class="layout">
+  <div class="col-main">
+    <section class="card" aria-labelledby="printers-title">
+      <div class="card-head">
+        <h2 id="printers-title">Printers</h2>
+        <span class="card-meta" id="printer-count"></span>
+      </div>
+      <div class="printer-grid" id="printers" role="radiogroup" aria-labelledby="printers-title"></div>
+      <p class="empty" id="no-printers" hidden>No printer is set up yet. Plug the printer into the Raspberry Pi,
+        switch it on and run the installer again.</p>
+    </section>
 
-  <section class="card">
-    <h2>Recent jobs</h2>
-    <ul id="jobs"><li class="empty">Nothing printed yet.</li></ul>
-  </section>
+    <section class="card" aria-labelledby="print-title">
+      <div class="card-head">
+        <h2 id="print-title">Print</h2>
+        <span class="card-meta" id="print-target"></span>
+      </div>
+      <div class="dropzone" id="drop" tabindex="0" role="button" aria-describedby="types">
+        <span class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg></span>
+        <div><strong>Choose files</strong> or drag them here</div>
+        <small id="types"></small>
+      </div>
+      <input id="picker" type="file" multiple hidden>
+      <ul class="file-list" id="files"></ul>
+
+      <div class="fields">
+        <label class="field field-copies"><span class="field-label">Copies</span>
+          <input id="copies" type="number" min="1" max="99" value="1" inputmode="numeric"></label>
+        <label class="field field-pages"><span class="field-label">Pages</span>
+          <input id="pages" type="text" placeholder="All, or e.g. 1-3, 5" autocomplete="off"></label>
+        <div class="field field-color" id="color-field" hidden>
+          <span class="field-label" id="color-label">Color</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="color-label">
+            <label class="is-checked"><input type="radio" name="color" value="color" checked>Color</label>
+            <label><input type="radio" name="color" value="mono">Black &amp; white</label>
+          </div>
+        </div>
+        <label class="field field-sides" id="sides-field" hidden><span class="field-label">Sides</span>
+          <select id="sides">
+            <option value="one">One-sided</option>
+            <option value="long">Two-sided, long edge</option>
+            <option value="short">Two-sided, short edge</option>
+          </select></label>
+      </div>
+
+      <div class="actions">
+        <button class="btn btn-primary" id="print" disabled>
+          <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span id="print-label">Print</span></button>
+      </div>
+      <div class="progress" id="bar-wrap" hidden><div class="progress-bar" id="bar"></div></div>
+      <div class="notice" id="msg" role="status" aria-live="polite" hidden></div>
+    </section>
+
+    <section class="card" id="scan-card" aria-labelledby="scan-title" hidden>
+      <div class="card-head">
+        <h2 id="scan-title">Scan</h2>
+        <span class="card-meta" id="scan-target"></span>
+      </div>
+      <p class="card-text" id="scan-hint"></p>
+      <div id="scan-controls" hidden>
+        <div class="fields">
+          <label class="field field-scan" id="scanner-label" hidden><span class="field-label">Scanner</span>
+            <select id="scanner"></select></label>
+          <label class="field field-scan"><span class="field-label">Quality</span><select id="dpi"></select></label>
+          <label class="field field-scan" id="mode-label"><span class="field-label">Color</span><select id="mode"></select></label>
+        </div>
+        <div class="actions">
+          <button class="btn btn-primary" id="scan">
+            <svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg><span id="scan-label">Scan page</span></button>
+        </div>
+        <div class="notice" id="scan-msg" role="status" aria-live="polite" hidden></div>
+        <ul class="scan-pages" id="scan-pages"></ul>
+        <div class="actions" id="page-actions" hidden>
+          <button class="btn btn-primary" id="save-pdf">Save as PDF</button>
+          <button class="btn btn-secondary" id="clear-pages">Clear</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <aside class="col-side">
+    <section class="card" aria-labelledby="jobs-title">
+      <div class="card-head"><h2 id="jobs-title">Recent jobs</h2></div>
+      <ul class="job-list" id="jobs"><li class="empty-line">Nothing printed yet.</li></ul>
+    </section>
+
+    <section class="card" id="share" aria-labelledby="share-title" hidden>
+      <div class="card-head"><h2 id="share-title">Use from other devices</h2></div>
+      <p class="card-text">Phones and tablets on this network find the printers by themselves.
+        To add one on a computer, use its address.</p>
+      <div class="segmented" role="group" aria-label="Computer">
+        <button type="button" data-scheme="ipp">Mac &amp; Linux</button>
+        <button type="button" data-scheme="http">Windows</button>
+      </div>
+      <ul class="addr-list" id="addr-list"></ul>
+    </section>
+  </aside>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const fmtSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+const store = {  // the browser may refuse storage (private mode); everything works without it
+  get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
+};
+const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"]};
+const JOB_STATES = {printing: ["In queue", "is-warn"], sent: ["Sent", "is-ok"], cancelled: ["Cancelled", "is-off"]};
+
+let printers = [];
+let selected = store.get("printer");
+let printersSig = "", jobsSig = "", shareSig = "";
 let chosen = [];
 let uploading = false;
 let maxMb = 100;
+let scheme = store.get("scheme") === "http" ? "http" : "ipp";
 
-const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
-const esc = s => s.replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const current = () => printers.find(p => p.name === selected) || null;
 
-function setMsg(text, cls) { $("msg").textContent = text; $("msg").className = cls || ""; }
-
-function renderFiles() {
-  $("files").innerHTML = chosen.map((f, i) =>
-    `<li><span class="name">${esc(f.name)}</span><span class="meta">${fmtSize(f.size)}</span>` +
-    `<button class="link" data-i="${i}" aria-label="Remove">✕</button></li>`).join("");
-  $("print").disabled = uploading || chosen.length === 0;
+function setNotice(el, text, kind) {
+  el.textContent = text || "";
+  el.className = "notice" + (kind ? " is-" + kind : "");
+  el.hidden = !text;
 }
 
-function addFiles(list) { chosen.push(...list); setMsg(""); renderFiles(); }
+// ---------------------------------------------------------------- printers
+function printerCard(p) {
+  const [label, cls] = STATES[p.state] || STATES.stopped;
+  return `<label class="printer ${cls}" data-name="${esc(p.name)}">
+    <input type="radio" name="printer" value="${esc(p.name)}">
+    <span class="printer-icon">${icon("printer")}</span>
+    <span class="printer-body">
+      <span class="printer-name" title="${esc(p.info)}">${esc(p.info)}</span>
+      <span class="printer-tags">
+        <span class="tag"><span class="swatch${p.color ? "" : " mono"}"></span>${p.color ? "Color" : "Black &amp; white"}</span>
+        ${p.duplex ? '<span class="tag">Two-sided</span>' : ""}
+        ${p.default ? '<span class="tag">Default</span>' : ""}
+      </span>
+      <span class="printer-status"><span class="dot"></span>${label}</span>
+      ${p.detail ? `<span class="printer-detail">${esc(p.detail)}</span>` : ""}
+    </span>
+    <span class="check">${icon("check")}</span>
+  </label>`;
+}
+
+function renderPrinters(list) {
+  printers = list;
+  if (!current()) {
+    const fallback = printers.find(p => p.default) || printers[0];
+    selected = fallback ? fallback.name : null;
+  }
+  $("printer-count").textContent = printers.length > 1 ? printers.length + " printers" : "";
+  $("no-printers").hidden = printers.length > 0;
+  const sig = JSON.stringify(printers);
+  if (sig !== printersSig) {  // rebuild only on a change, so clicks and focus are not lost
+    printersSig = sig;
+    $("printers").innerHTML = printers.map(printerCard).join("");
+  }
+  showSelection();
+}
+
+function showSelection() {
+  document.querySelectorAll("#printers .printer").forEach(el => {
+    const on = el.dataset.name === selected;
+    el.classList.toggle("is-selected", on);
+    el.querySelector("input").checked = on;
+  });
+  const p = current();
+  $("print-target").innerHTML = p ? `to <strong>${esc(p.info)}</strong>` : "";
+  // only the options the selected printer's driver offers
+  $("color-field").hidden = !(p && p.color);
+  $("sides-field").hidden = !(p && p.duplex);
+  if (!(p && p.color)) setColor("color");
+  if (!(p && p.duplex)) $("sides").value = "one";
+  renderFiles();
+}
+
+$("printers").addEventListener("change", e => {
+  if (e.target.name !== "printer") return;
+  selected = e.target.value;
+  store.set("printer", selected);
+  showSelection();
+});
+
+function setColor(value) {
+  document.querySelectorAll("input[name=color]").forEach(input => {
+    input.checked = input.value === value;
+    input.parentElement.classList.toggle("is-checked", input.checked);
+  });
+}
+document.querySelectorAll("input[name=color]").forEach(input => input.addEventListener("change", () => setColor(input.value)));
+const colorChoice = () => (document.querySelector("input[name=color]:checked") || {value: "color"}).value;
+
+// ---------------------------------------------------------------- printing
+function renderFiles() {
+  $("files").innerHTML = chosen.map((f, i) =>
+    `<li class="file">${icon("file")}<span class="file-name">${esc(f.name)}</span>` +
+    `<span class="file-size">${fmtSize(f.size)}</span>` +
+    `<button class="icon-btn" data-i="${i}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></li>`).join("");
+  $("print").disabled = uploading || !chosen.length || !current();
+  $("print-label").textContent = uploading ? "Sending…" : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
+}
+
+function addFiles(list) { chosen.push(...list); setNotice($("msg"), ""); renderFiles(); }
 
 $("drop").onclick = () => $("picker").click();
 $("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("picker").click(); } };
 $("picker").onchange = e => { addFiles([...e.target.files]); e.target.value = ""; };
 $("files").onclick = e => {
-  const i = e.target.dataset && e.target.dataset.i;
-  if (i !== undefined) { chosen.splice(+i, 1); renderFiles(); }
+  const btn = e.target.closest("button[data-i]");
+  if (btn) { chosen.splice(+btn.dataset.i, 1); renderFiles(); }
 };
-["dragenter", "dragover"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("over"); }));
-["dragleave", "drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("over"); }));
+["dragenter", "dragover"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("is-over"); }));
+["dragleave", "drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("is-over"); }));
 $("drop").addEventListener("drop", e => addFiles([...e.dataTransfer.files]));
 
 $("print").onclick = () => {
+  const p = current();
+  if (!p || !chosen.length) return;
   const form = new FormData();
   chosen.forEach(f => form.append("files", f));
+  form.append("printer", p.name);
   form.append("copies", $("copies").value || "1");
   form.append("pages", $("pages").value);
-  form.append("sides", $("sides").value);
+  if (p.duplex) form.append("sides", $("sides").value);
+  if (p.color) form.append("color", colorChoice());
 
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/print");
-  xhr.upload.onprogress = e => { if (e.lengthComputable) $("bar").value = (e.loaded / e.total) * 100; };
+  xhr.upload.onprogress = e => { if (e.lengthComputable) $("bar").style.width = (e.loaded / e.total * 100) + "%"; };
   xhr.onloadend = () => {
     uploading = false;
-    $("bar").style.display = "none";
+    $("bar-wrap").hidden = true;
     let data = {};
     try { data = JSON.parse(xhr.responseText); } catch (_) {}
     if (!data.results) {
-      const tooBig = xhr.status === 413 ? `Files are too large (limit ${maxMb} MB per upload).` : "";
-      setMsg(data.error || tooBig || "Could not reach the print server.", "err");
+      const tooBig = xhr.status === 413 ? `The files are too large (limit ${maxMb} MB per upload).` : "";
+      setNotice($("msg"), data.error || tooBig || "Could not reach the print server.", "bad");
     } else {
       const failed = data.results.filter(r => !r.ok);
       const sent = data.results.length - failed.length;
-      const parts = [];
-      if (sent) parts.push(`Sent ${sent} file${sent > 1 ? "s" : ""} to the printer.`);
-      failed.forEach(r => parts.push(`${r.name}: ${r.error}`));
-      setMsg(parts.join("\n"), failed.length ? "err" : "ok");
-      // keep only the files that failed so they can be retried
-      const bad = new Set(failed.map(r => r.name));
+      const lines = [];
+      if (sent) lines.push(`Sent ${sent === 1 ? "1 file" : sent + " files"} to ${p.info}.`);
+      failed.forEach(r => lines.push(`${r.name}: ${r.error}`));
+      setNotice($("msg"), lines.join("\n"), failed.length ? "bad" : "ok");
+      const bad = new Set(failed.map(r => r.name));  // keep only failed files, to retry them
       chosen = chosen.filter(f => bad.has(f.name));
     }
     renderFiles();
     refresh();
   };
   uploading = true;
-  $("bar").value = 0;
-  $("bar").style.display = "block";
-  setMsg("Uploading…");
-  $("print").disabled = true;
+  $("bar").style.width = "0";
+  $("bar-wrap").hidden = false;
+  setNotice($("msg"), "");
+  renderFiles();
   xhr.send(form);
 };
 
-function copyText(id, btn) {
-  const text = $(id).textContent;
-  const done = () => { btn.textContent = "Copied"; setTimeout(() => btn.textContent = "Copy", 1500); };
-  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done); return; }
+// ---------------------------------------------------------------- jobs
+function renderJobs(jobs) {
+  const sig = JSON.stringify(jobs);
+  if (sig === jobsSig) return;
+  jobsSig = sig;
+  $("jobs").innerHTML = jobs.length ? jobs.map(j => {
+    const queued = j.status === "printing";
+    const [label, cls] = JOB_STATES[j.status] || JOB_STATES.sent;
+    const meta = [j.printer_info, j.time, j.copies > 1 ? j.copies + " copies" : ""].filter(Boolean).join(" · ");
+    return `<li class="job"><span class="job-icon">${icon("file")}</span>` +
+      `<span class="job-main"><span class="job-name" title="${esc(j.name)}">${esc(j.name)}</span>` +
+      `<span class="job-meta">${esc(meta)}</span></span>` +
+      `<span class="job-side"><span class="pill ${cls}">${label}</span>` +
+      (queued ? `<button class="link-btn" data-cancel="${j.id}">Cancel</button>` : "") + `</span></li>`;
+  }).join("") : '<li class="empty-line">Nothing printed yet.</li>';
+}
+
+$("jobs").onclick = async e => {
+  const btn = e.target.closest("button[data-cancel]");
+  if (!btn) return;
+  btn.disabled = true;
+  await fetch("/api/cancel/" + btn.dataset.cancel, {method: "POST"}).catch(() => {});
+  refresh();
+};
+
+// ---------------------------------------------------------------- addresses for other devices
+function renderShare() {
+  $("share").hidden = !printers.length;
+  document.querySelectorAll("[data-scheme]").forEach(b => {
+    b.classList.toggle("is-checked", b.dataset.scheme === scheme);
+    b.setAttribute("aria-pressed", b.dataset.scheme === scheme);
+  });
+  const sig = scheme + JSON.stringify(printers.map(p => [p.name, p.info]));
+  if (sig === shareSig) return;
+  shareSig = sig;
+  $("addr-list").innerHTML = printers.map((p, i) =>
+    `<li><div class="addr-name">${esc(p.info)}</div><div class="addr-row">` +
+    // <wbr>: where a long address may wrap (after the host, after "/printers/")
+    `<code id="addr-${i}">${scheme}://${esc(location.hostname)}:631<wbr>/printers/<wbr>${esc(p.name)}</code>` +
+    `<button class="btn btn-secondary btn-sm" data-copy="addr-${i}">${icon("copy")}<span>Copy</span></button></div></li>`).join("");
+}
+
+document.querySelectorAll("[data-scheme]").forEach(b => b.onclick = () => {
+  scheme = b.dataset.scheme;
+  store.set("scheme", scheme);
+  renderShare();
+});
+
+$("addr-list").onclick = e => {
+  const btn = e.target.closest("button[data-copy]");
+  if (!btn) return;
+  const code = $(btn.dataset.copy), label = btn.querySelector("span");
+  const done = () => { label.textContent = "Copied"; setTimeout(() => { label.textContent = "Copy"; }, 1500); };
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(code.textContent).then(done); return; }
   const range = document.createRange();  // plain http on a LAN is not a secure context: select + execCommand
-  range.selectNodeContents($(id));
+  range.selectNodeContents(code);
   getSelection().removeAllRanges(); getSelection().addRange(range);
   try { document.execCommand("copy"); done(); } catch (_) {}
-}
-document.querySelectorAll("[data-copy]").forEach(b => b.onclick = () => copyText(b.dataset.copy, b));
+};
 
 // ---------------------------------------------------------------- scanning
 let scanPages = [];   // scanned pages of the current document, in order: [{id}]
@@ -1253,8 +1787,6 @@ let scannerSig = "";
 let scanning = false;
 try { scanPages = JSON.parse(sessionStorage.getItem("scanPages") || "[]"); } catch (_) {}
 const savePages = () => { try { sessionStorage.setItem("scanPages", JSON.stringify(scanPages)); } catch (_) {} };
-
-function setScanMsg(text, cls) { $("scan-msg").textContent = text; $("scan-msg").className = cls || ""; }
 
 function fillSelect(sel, items, preferred) {  // items: [[value, label]]; keeps the current choice if still offered
   const keep = sel.value, values = items.map(([v]) => String(v));
@@ -1265,6 +1797,7 @@ function fillSelect(sel, items, preferred) {  // items: [[value, label]]; keeps 
 function updateScanOptions() {
   const s = scanners.find(x => x.device === $("scanner").value) || scanners[0];
   if (!s) return;
+  $("scan-target").innerHTML = `with <strong>${esc(s.name)}</strong>`;
   const dpis = s.dpis.length ? s.dpis : [150, 300, 600];
   fillSelect($("dpi"), dpis.map(d => [d, d + " dpi" + (d <= 150 ? " (fast)" : d >= 600 ? " (slow)" : "")]),
              dpis.includes(300) ? 300 : dpis[Math.floor(dpis.length / 2)]);
@@ -1279,9 +1812,10 @@ function renderScan(scan) {
   scanners = scan.scanners;
   $("scan-controls").hidden = !scanners.length;
   $("scan-hint").textContent = !scanners.length
-    ? (scan.searching ? "Looking for scanners…" : "No scanner found. Check it is plugged in and switched on.")
+    ? (scan.searching ? "Looking for scanners…" : "No scanner found. Check that the printer is plugged in and switched on.")
     : scan.busy && !scanning ? "The scanner is busy: someone else is scanning."
-    : "Put the page face down on the glass, then press Scan.";
+    : "Put the page face down on the glass, then press Scan page.";
+  if (!scanners.length) $("scan-target").textContent = "";
   const sig = JSON.stringify(scanners);
   if (sig === scannerSig) return;  // rebuild the menus only when the scanners change
   scannerSig = sig;
@@ -1292,17 +1826,17 @@ function renderScan(scan) {
 
 function renderPages() {
   $("scan-pages").innerHTML = scanPages.map((p, i) =>
-    `<li><img src="/api/scan/${p.id}.jpg?thumb=1" alt="Page ${i + 1}" data-id="${p.id}">` +
-    `<div class="bar"><span>Page ${i + 1}</span><a href="/api/scan/${p.id}.jpg?download=1" download>JPG</a>` +
-    `<button class="link" data-remove="${i}" aria-label="Remove page ${i + 1}">✕</button></div></li>`).join("");
+    `<li class="scan-page"><img src="/api/scan/${p.id}.jpg?thumb=1" alt="Page ${i + 1}" data-id="${p.id}">` +
+    `<div class="scan-page-bar"><span>Page ${i + 1}</span><a href="/api/scan/${p.id}.jpg?download=1" download>JPG</a>` +
+    `<button class="icon-btn" data-remove="${i}" aria-label="Remove page ${i + 1}">${icon("x")}</button></div></li>`).join("");
   $("page-actions").hidden = !scanPages.length;
-  $("scan").textContent = scanning ? "Scanning…" : scanPages.length ? "Scan another page" : "Scan page";
+  $("scan-label").textContent = scanning ? "Scanning…" : scanPages.length ? "Scan another page" : "Scan page";
   $("scan").disabled = scanning;
 }
 
 $("scan-pages").onclick = e => {
-  const i = e.target.dataset && e.target.dataset.remove;
-  if (i !== undefined) { scanPages.splice(+i, 1); savePages(); renderPages(); }
+  const btn = e.target.closest("button[data-remove]");
+  if (btn) { scanPages.splice(+btn.dataset.remove, 1); savePages(); renderPages(); }
 };
 // pages are kept on the server for 2 hours; drop ones that have expired
 $("scan-pages").addEventListener("error", e => {
@@ -1314,28 +1848,28 @@ $("scan-pages").addEventListener("error", e => {
 $("scan").onclick = async () => {
   scanning = true;
   renderPages();
-  setScanMsg("Scanning… at high quality this can take a minute.");
+  setNotice($("scan-msg"), "Scanning… at high quality this can take a minute.");
   const form = new FormData();
   form.append("device", $("scanner").value);
   form.append("dpi", $("dpi").value);
   if (!$("mode-label").hidden) form.append("mode", $("mode").value);
   let data;
   try { data = await (await fetch("/api/scan", {method: "POST", body: form})).json(); }
-  catch (_) { data = {error: "Could not reach the server."}; }
+  catch (_) { data = {error: "Could not reach the print server."}; }
   scanning = false;
   if (data.id) {
     scanPages.push({id: data.id});
     savePages();
-    setScanMsg(`Page ${scanPages.length} scanned.`, "ok");
+    setNotice($("scan-msg"), `Page ${scanPages.length} scanned.`, "ok");
   } else {
-    setScanMsg(data.error || "Scan failed.", "err");
+    setNotice($("scan-msg"), data.error || "Scan failed.", "bad");
   }
   renderPages();
 };
 
 $("save-pdf").onclick = async () => {
   $("save-pdf").disabled = true;
-  setScanMsg("Making the PDF…");
+  setNotice($("scan-msg"), "Making the PDF…");
   const form = new FormData();
   form.append("ids", scanPages.map(p => p.id).join(","));
   try {
@@ -1347,59 +1881,44 @@ $("save-pdf").onclick = async () => {
     a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    setScanMsg(`Saved ${name} (${scanPages.length} page${scanPages.length > 1 ? "s" : ""}).`, "ok");
+    setNotice($("scan-msg"), `Saved ${name} (${scanPages.length === 1 ? "1 page" : scanPages.length + " pages"}).`, "ok");
   } catch (e) {
-    setScanMsg(e.message, "err");
+    setNotice($("scan-msg"), e.message, "bad");
   }
   $("save-pdf").disabled = false;
 };
 
-$("clear-pages").onclick = () => { scanPages = []; savePages(); setScanMsg(""); renderPages(); };
+$("clear-pages").onclick = () => { scanPages = []; savePages(); setNotice($("scan-msg"), ""); renderPages(); };
 
-$("jobs").onclick = async e => {
-  const id = e.target.dataset && e.target.dataset.cancel;
-  if (!id) return;
-  e.target.disabled = true;
-  await fetch("/api/cancel/" + id, {method: "POST"});
-  refresh();
-};
+// ---------------------------------------------------------------- status, every few seconds
+function setConnected(ok) {
+  $("conn").className = "conn " + (ok ? "is-ok" : "is-bad");
+  $("conn-text").textContent = ok ? "Online" : "Can't reach the print server";
+}
 
 async function refresh() {
   let s;
-  try { s = await (await fetch("/api/status")).json(); }
-  catch (_) {
-    $("printer").className = "pill missing";
-    $("printer-text").textContent = "Server unreachable";
-    return;
+  try { s = await (await fetch("/api/status", {cache: "no-store"})).json(); }
+  catch (_) { setConnected(false); return; }
+  setConnected(true);
+  if (s.host) {
+    $("server-name").textContent = s.host;
+    document.title = "Print Server · " + s.host;
   }
-  const p = s.printer;
   maxMb = s.max_mb;
-  const labels = {idle: "Ready", printing: "Printing…", stopped: "Needs attention", missing: "No printer"};
-  $("printer").className = "pill " + p.state;
-  $("printer-text").textContent = (p.name ? p.name.replace(/_/g, " ") + " · " : "") + labels[p.state];
-  $("printer-detail").textContent = p.detail || "";
-  $("share").hidden = !p.name;
-  if (p.name) {
-    const path = `${location.hostname}:631/printers/${p.name}`;
-    $("url-ipp").textContent = "ipp://" + path;
-    $("url-http").textContent = "http://" + path;
-  }
-  $("types").textContent = "PDF, images, text" + (s.office ? ", Word / Excel / PowerPoint" : "") +
-                            " · up to " + s.max_mb + " MB";
+  $("types").textContent = "PDF, images, text" + (s.office ? ", Word, Excel, PowerPoint" : "") + " · up to " + s.max_mb + " MB";
   $("picker").accept = s.types.map(t => "." + t).join(",");
+  renderPrinters(s.printers);
+  renderJobs(s.jobs);
+  renderShare();
   if (s.scan) renderScan(s.scan);
-
-  $("jobs").innerHTML = s.jobs.length ? s.jobs.map(j =>
-    `<li><span class="name">${esc(j.name)}${j.copies > 1 ? " ×" + j.copies : ""}</span>` +
-    `<span class="meta">${j.time} · ${j.status === "printing" ? "in queue" : "sent"}</span>` +
-    (j.status === "printing" ? `<button class="link" data-cancel="${j.id}">Cancel</button>` : "") +
-    `</li>`).join("") : '<li class="empty">Nothing printed yet.</li>';
 }
 
 renderFiles();
 renderPages();
 refresh();
-setInterval(refresh, 3000);
+setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 </script>
 </body>
 </html>
