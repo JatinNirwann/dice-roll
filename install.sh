@@ -23,7 +23,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-17
+VERSION=2026-12-17.3
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -69,12 +69,19 @@ install_packages() {
   # new one with "dpkg was interrupted". Finish it first; this does nothing if nothing is pending.
   dpkg --force-confdef --force-confold --configure -a ||
     die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
+  local added_updates=0
+  if add_updates_suite; then added_updates=1; fi
   # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
   # fail even when the distribution's own lists, which have everything this needs, updated fine.
   if ! apt-get update; then
     warn "apt-get update reported errors (see above), usually from a third-party repository."
     warn "Continuing: everything this installs comes from your distribution's own repositories."
   fi
+  if (( added_updates )) && ! apt_has_suite "$(os_release_field VERSION_CODENAME)-updates"; then
+    rm -f "$UPDATES_SOURCES"
+    warn "Ubuntu's updates package source could not be loaded (see the apt errors above), so it was removed again."
+  fi
+  repair_damaged_packages
 
   # Required: the install stops if any of these cannot be installed.
   apt_install cups cups-filters ghostscript curl python3 python3-flask python3-waitress ||
@@ -111,18 +118,116 @@ apt_install() {
   apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
 }
 
-# Ubuntu and Debian expect their "<release>-updates" package section. If it is missing from the
-# package sources while the installed system already has libraries from it, apt cannot install
-# packages that need those libraries ("unmet dependencies ... but ... is to be installed").
+os_release_field() {  # os_release_field <NAME>: e.g. ID -> ubuntu, VERSION_CODENAME -> noble
+  # read just that line: sourcing the file would also define VERSION, which this script uses
+  sed -n "s/^$1=\"\{0,1\}\([^\"]*\)\"\{0,1\}\$/\1/p" /etc/os-release 2>/dev/null || true
+}
+apt_has_suite() {  # apt_has_suite <suite>: were package lists loaded from it (by apt-get update)?
+  local policy
+  policy=$(apt-cache policy 2>/dev/null || true)  # not piped into grep -q: that can fail with pipefail
+  grep -q " $1/" <<<"$policy"
+}
+
+# Ubuntu ships fixes in "<release>-updates". Some images (seen with Ubuntu Server 24.04 for the
+# Raspberry Pi) have no such package source, although their own libraries already come from it,
+# so apt cannot install packages that need those libraries (scanning needs `acl`):
+#   acl : Depends: libacl1 (= 2.3.2-1build1) but 2.3.2-1build1.1 is to be installed
+# Every normal Ubuntu install has it; add it, in a file of its own, when it is missing.
+UPDATES_SOURCES=/etc/apt/sources.list.d/$APP-ubuntu-updates.sources
+updates_suite_missing() {  # prints the release codename if this is Ubuntu without <codename>-updates
+  local codename suites
+  [[ $(os_release_field ID) == ubuntu ]] || return 1
+  codename=$(os_release_field VERSION_CODENAME)
+  [[ -n $codename ]] || return 1
+  # apt's own reading of the configured sources: both file formats, disabled entries left out
+  # shellcheck disable=SC2016  # $(RELEASE) is apt's placeholder, not a shell expansion
+  suites=$(apt-get indextargets --format '$(RELEASE)' 2>/dev/null) || return 1
+  grep -qx "$codename-updates" <<<"$suites" && return 1
+  printf '%s\n' "$codename"
+}
+add_updates_suite() {  # returns 0 if it added the source
+  local codename components uri keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
+  codename=$(updates_suite_missing) || return 1
+  # same sections (main, universe, ...) as the release itself
+  # shellcheck disable=SC2016  # apt placeholders
+  components=$(apt-get indextargets --format '$(RELEASE) $(COMPONENT)' 2>/dev/null |
+    awk -v r="$codename" '$1 == r && $2 ~ /^(main|restricted|universe|multiverse)$/ && !seen[$2]++ { printf "%s%s", (n++ ? " " : ""), $2 }')
+  [[ -n $components ]] || components="main restricted universe multiverse"
+  case $(dpkg --print-architecture) in
+    amd64|i386) uri=http://archive.ubuntu.com/ubuntu/ ;;
+    *)          uri=http://ports.ubuntu.com/ubuntu-ports/ ;;  # arm64 (Raspberry Pi), armhf, ...
+  esac
+  info "Adding Ubuntu's '$codename-updates' package source, which this system is missing ($UPDATES_SOURCES)"
+  {
+    printf '# Added by the %s installer: Ubuntu updates for %s, which were missing from the sources.\n' "$APP" "$codename"
+    printf 'Types: deb\nURIs: %s\nSuites: %s-updates\nComponents: %s\n' "$uri" "$codename" "$components"
+    if [[ -f $keyring ]]; then printf 'Signed-By: %s\n' "$keyring"; fi
+  } >"$UPDATES_SOURCES"
+}
+# Ubuntu and Debian expect their "<release>-updates" package section. If it is still missing
+# (not Ubuntu, or it could not be added) while the installed system already has libraries from
+# it, apt cannot install packages that need them ("unmet dependencies ... but ... is to be
+# installed"): say how to fix that.
 missing_updates_hint() {
   local codename
-  # read just that line: sourcing the file would also define VERSION, which this script uses
-  codename=$(sed -n 's/^VERSION_CODENAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null || true)
+  codename=$(os_release_field VERSION_CODENAME)
   [[ -n $codename ]] || return 0
-  apt-cache policy 2>/dev/null | grep -q " $codename-updates/" && return 0
+  apt_has_suite "$codename-updates" && return 0
   warn "Your package sources do not include '$codename-updates', which this system's installed"
   warn "libraries come from, so apt cannot install the packages above. Add '$codename-updates' to"
   warn "your sources, run 'sudo apt update', then run this script again (see README.md, Troubleshooting)."
+}
+
+# A file that is empty although its package says it has content is what switching the Pi off
+# without shutting it down (or a worn-out SD card) leaves behind. An empty library stops every
+# program that needs it; CUPS then fails to start with
+#   error while loading shared libraries: libavahi-common.so.3: file too short
+# Reinstalling the package that owns the file puts it back.
+damaged_packages() {  # prints the packages that own such files, one per line
+  local diverted
+  # A diverted file was replaced on purpose, by another package or the admin, so it is left
+  # alone (the "usr-is-merged" diversions only move files and do not count).
+  diverted=$(dpkg-divert --list 2>/dev/null | grep -v '\.usr-is-merged by ' |
+    sed -n 's/^\(local \)\{0,1\}diversion of \(.*\) to .*$/\2/p') || true
+  # dpkg's md5sums list every packaged file except config files, with its checksum; an empty
+  # file's checksum is d41d8cd9..., so files that are meant to be empty are not reported.
+  { find /usr /bin /sbin /lib /lib64 /opt -xdev -type f -size 0 2>/dev/null || true; } |
+    DIVERTED=$diverted awk '
+      function norm(p) { sub(/^\//, "", p); sub(/^usr\//, "", p); return p }  # /lib = /usr/lib
+      BEGIN { k = split(ENVIRON["DIVERTED"], d, "\n"); for (i = 1; i <= k; i++) diverted[norm(d[i])] = 1 }
+      FILENAME == "-" { p = norm($0); if (!(p in diverted)) { empty[p] = 1; n++ }; next }
+      !n { exit }  # nothing is empty: skip reading the md5sums
+      {
+        p = $0; sub(/^[0-9a-f]+ +/, "", p); p = norm(p)
+        if (!(p in empty)) next
+        if ($1 == "d41d8cd98f00b204e9800998ecf8427e") { meant_empty[p] = 1; next }
+        pkg = FILENAME; sub(/^.*\//, "", pkg); sub(/\.md5sums$/, "", pkg)
+        owners[p] = owners[p] " " pkg
+      }
+      END { for (p in owners) if (!(p in meant_empty)) print substr(owners[p], 2) }
+    ' - /var/lib/dpkg/info/*.md5sums | tr ' ' '\n' | sort -u
+}
+repair_damaged_packages() {
+  local pkgs=() pkg failed=()
+  mapfile -t pkgs < <(damaged_packages || true)
+  (( ${#pkgs[@]} )) || return 0
+  warn "Some system files are empty although they should not be. That happens when the Pi loses"
+  warn "power while writing (unplugged without shutting down) or when its SD card is wearing out."
+  info "Reinstalling the packages they belong to: ${pkgs[*]}"
+  if ! apt_install --reinstall "${pkgs[@]}"; then
+    for pkg in "${pkgs[@]}"; do apt_install --reinstall "$pkg" || failed+=("$pkg"); done
+  fi
+  if (( ${#failed[@]} )); then
+    warn "Could not repair: ${failed[*]} (see the apt errors above)."
+  else
+    info "Repaired."
+  fi
+  if dmesg 2>/dev/null | grep -i 'under-\{0,1\}voltage detected' >/dev/null; then
+    warn "The Pi has reported under-voltage: its power supply is too weak, which damages the SD card."
+    warn "Use a proper power supply (the official one for your Pi model)."
+  fi
+  warn "To keep this from happening, shut the Pi down with 'sudo poweroff' and wait until its green"
+  warn "light stops blinking before you unplug it."
 }
 
 # Installs optional packages one at a time, so one that cannot be installed (for example a
@@ -144,7 +249,7 @@ install_optional() {  # install_optional [--no-install-recommends] pkg...
 # ------------------------------------------------------------------ 2. CUPS
 start_cups() {
   say "Starting CUPS"
-  systemctl enable --now cups
+  systemctl enable --now cups || true  # if it fails, wait_for_cups shows why
   # cups-browsed auto-discovers network printers and listens on the network; this
   # box only needs its own USB printer, so keep it off.
   systemctl disable --now cups-browsed 2>/dev/null || true
@@ -155,7 +260,9 @@ wait_for_cups() {
   local _
   # check the text: `lpstat -r` exits 0 even when it says "scheduler is not running"
   for _ in $(seq 1 20); do LC_ALL=C lpstat -r 2>/dev/null | grep -qx "scheduler is running" && return 0; sleep 1; done
-  die "CUPS did not start - check: systemctl status cups"
+  warn "CUPS did not start. Its last messages:"
+  { journalctl -u cups -n 15 --no-pager -o cat 2>/dev/null || true; } | sed 's/^/      /' >&2
+  die "CUPS did not start (see its messages above; more with: systemctl status cups)"
 }
 
 # Prints "uri US device-id US make-and-model" (US = \x1f) for each USB printer CUPS can see.
@@ -615,13 +722,22 @@ confirm() {
   if ! (exec </dev/tty) 2>/dev/null; then
     die "there is no terminal to ask for confirmation on. To install without asking, add --yes (from curl: ... | sudo bash -s -- --yes)"
   fi
+  local codename updates_line="" reset_line=""
+  if codename=$(updates_suite_missing); then
+    updates_line=$'\n'"  - adds Ubuntu's '$codename-updates' package source, which this system is missing"
+  fi
+  if (( RESET_PRINTER )); then
+    reset_line=$'\n'"  --reset-printer: every USB printer setup is removed and set up again."
+  fi
   cat <<EOF
 
 USB Wi-Fi Print Server, installer $VERSION, on $(hostname):
   - installs CUPS, printer drivers (the printer maker's own where one is needed) and a web app
   - sets up every USB printer that is plugged in and switched on, and shares it on your network
   - starts a web page on port $PORT to print and scan from any device, also after every reboot
-  Printers that are already set up are left as they are.$( ((RESET_PRINTER)) && printf '\n  --reset-printer: every USB printer setup is removed and set up again.' )
+  - repairs what would stop the install, if it finds any: an unfinished package install, or
+    system files a power cut left empty (by reinstalling their packages)$updates_line
+  Printers that are already set up are left as they are.$reset_line
 
 EOF
   local answer=""

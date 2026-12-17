@@ -107,6 +107,9 @@ Pi's CUPS converts it for the printer.
 
 - `install.sh` contains everything: the installer logic and, near the bottom (`write_app`),
   the small Flask web app (`app.py`) and its page (`index.html`). Edit them there.
+- Before installing anything, it repairs what would stop the install: it finishes a package
+  install that was cut off, reinstalls packages whose files a power cut left empty, and on
+  Ubuntu adds the `<release>-updates` package source if it is missing.
 - The web app saves an upload to a temp file, hands it to CUPS with `lp` for the chosen
   printer, and deletes it. Printing, drivers and format conversion are all done by CUPS; the
   page only offers the options (color, two-sided) the chosen printer's driver supports.
@@ -153,17 +156,36 @@ come from a third-party repository you added for something else. The installer w
 carries on, because everything it needs comes from your distribution. To clean up the warning,
 find the source with `grep -rl <host> /etc/apt/sources.list.d/` and fix or remove it.
 
-**"Could not install: ..." with "unmet dependencies ... but ... is to be installed".** Your
-package sources are missing Ubuntu's `noble-updates` section (the installer says so), while the
-system already has libraries from it, so apt cannot install packages that need them. Scanning
-is affected (it needs `acl`); printing is not. Check, then add it back:
+**"Could not install: ..." with "unmet dependencies ... but ... is to be installed"** (for
+example `acl : Depends: libacl1 (= 2.3.2-1build1) but 2.3.2-1build1.1 is to be installed`).
+Your package sources are missing Ubuntu's `noble-updates` section, while the system already has
+libraries from it, so apt cannot install packages that need them. Scanning is affected (it
+needs `acl`); printing is not. On Ubuntu the installer adds the missing section by itself
+(installer version 2026-12-17.3 and later; it says so before it starts), in
+`/etc/apt/sources.list.d/usb-wifi-print-ubuntu-updates.sources`. To add it by hand instead:
 
 ```bash
 grep -n "^Suites" /etc/apt/sources.list.d/ubuntu.sources   # shows "Suites: noble" and "Suites: noble-security"
 sudo sed -i 's/^Suites: noble$/Suites: noble noble-updates noble-backports/' /etc/apt/sources.list.d/ubuntu.sources
 sudo apt update
-sudo ./install.sh
+sudo bash install.sh
 ```
+
+**"CUPS did not start", with `error while loading shared libraries: ... file too short` or
+`... is empty, not checked`.** Some system files are empty: the Pi lost power while they were
+being written (it was unplugged without shutting down), or its SD card is wearing out. Run
+`sudo bash install.sh` again: it finds packages with files that are empty although they should
+not be, and reinstalls them. To fix one by hand, find the package that owns the file and
+reinstall it:
+
+```bash
+dpkg -S /usr/lib/aarch64-linux-gnu/libavahi-common.so.3   # prints the package, e.g. libavahi-common3
+sudo apt install --reinstall libavahi-common3
+```
+
+To keep it from happening again, shut the Pi down with `sudo poweroff` and wait for the green
+light to stop blinking before unplugging it, and use a proper power supply (the official one
+for your Pi model). If files keep getting damaged, replace the SD card.
 
 **A printer is missing from the page.** Check it is plugged in and switched on, then run
 `sudo bash install.sh` again: it adds printers that are not set up yet. If it still does not
@@ -219,3 +241,7 @@ sudo userdel usbprint
 lpstat -v                      # lists the printers; remove each with:  sudo lpadmin -x <name>
 sudo cupsctl --no-share-printers
 ```
+
+If the installer added Ubuntu's updates package source
+(`/etc/apt/sources.list.d/usb-wifi-print-ubuntu-updates.sources`), keep it: it is part of a
+normal Ubuntu setup, and without it apt cannot install some packages.
