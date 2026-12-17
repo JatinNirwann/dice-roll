@@ -23,7 +23,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-17.3
+VERSION=2026-12-17.4
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -65,10 +65,14 @@ EOF
 install_packages() {
   say "Installing packages (CUPS, printer drivers, web server)  [installer $VERSION]"
   export DEBIAN_FRONTEND=noninteractive
+  wait_for_package_manager
   # An earlier install that was cut off (closed SSH session, power loss, Ctrl-C) blocks every
   # new one with "dpkg was interrupted". Finish it first; this does nothing if nothing is pending.
-  dpkg --force-confdef --force-confold --configure -a ||
-    die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
+  if ! dpkg --force-confdef --force-confold --configure -a; then
+    wait_for_package_manager  # the automatic updates may have started again just now
+    dpkg --force-confdef --force-confold --configure -a ||
+      die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
+  fi
   local added_updates=0
   if add_updates_suite; then added_updates=1; fi
   # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
@@ -115,7 +119,42 @@ install_packages() {
 # apt-get install that never stops to ask a question: when an updated package ships a new
 # version of a config file you (or this script) changed, keep yours.
 apt_install() {
-  apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+  # DPkg::Lock::Timeout: if the automatic updates start meanwhile, wait for them instead of failing
+  apt-get install -y -o DPkg::Lock::Timeout=3600 \
+    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+}
+
+# Ubuntu installs updates by itself in the background ("unattended-upgrades"), often soon after
+# the Pi is switched on, and that can take a long time on a Pi. Meanwhile apt and dpkg are
+# locked ("dpkg frontend lock was locked by another process"), so wait for it to finish.
+lock_holder() {  # lock_holder <file>: prints the PID holding a lock on <file>, if there is one
+  local dev ino want
+  read -r dev ino < <(stat -L -c '%d %i' "$1" 2>/dev/null) || return 0
+  # /proc/locks has the file's device as hex major:minor, e.g. "1: POSIX ADVISORY WRITE 4933 b3:02:262147 0 EOF"
+  want=$(printf '%02x:%02x:%s' $(( (dev >> 8) & 0xfff )) $(( (dev & 0xff) | ((dev >> 12) & 0xfff00) )) "$ino")
+  awk -v want="$want" '$2 != "->" && $6 == want { print $5; exit }' /proc/locks 2>/dev/null || true
+}
+wait_for_package_manager() {
+  local lock pid waited=0
+  while :; do
+    pid=""
+    for lock in /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock; do
+      pid=$(lock_holder "$lock")
+      [[ -n $pid ]] && break
+    done
+    [[ -n $pid ]] || break
+    if (( waited == 0 )); then
+      warn "Another program is installing packages right now (usually Ubuntu's automatic updates):"
+      warn "  $(ps -o args= -p "$pid" 2>/dev/null || echo "process $pid")"
+      info "Waiting for it to finish; on a Pi that can take a while. Do not switch the Pi off meanwhile."
+    elif (( waited % 60 == 0 )); then
+      info "Still waiting ($(( waited / 60 )) min)..."
+    fi
+    (( waited < 3600 )) || die "packages are still being installed (process $pid) after an hour. Run this again later."
+    sleep 5
+    waited=$(( waited + 5 ))
+  done
+  if (( waited )); then info "It has finished. Continuing."; fi
 }
 
 os_release_field() {  # os_release_field <NAME>: e.g. ID -> ubuntu, VERSION_CODENAME -> noble
@@ -182,8 +221,25 @@ missing_updates_hint() {
 # without shutting it down (or a worn-out SD card) leaves behind. An empty library stops every
 # program that needs it; CUPS then fails to start with
 #   error while loading shared libraries: libavahi-common.so.3: file too short
-# Reinstalling the package that owns the file puts it back.
-damaged_packages() {  # prints the packages that own such files, one per line
+# The same power cut usually damages dpkg's own records of those packages as well, so the damage
+# is looked for in three ways. Reinstalling the packages that own the files puts everything back.
+damaged_dpkg_records() {  # prints installed packages whose dpkg records are missing or empty
+  local info=/var/lib/dpkg/info pkg f
+  # shellcheck disable=SC2016  # dpkg-query placeholders, not shell expansions
+  while read -r pkg; do
+    # the list of a package's files is never empty (not even for packages with no files)
+    if [[ ! -s $info/$pkg.list ]]; then
+      echo "$pkg"
+    elif [[ -e $info/$pkg.md5sums && ! -s $info/$pkg.md5sums ]]; then
+      # an empty checksum list is normal for a package that only holds symlinks
+      while read -r f; do
+        if [[ -f $f && ! -L $f ]]; then echo "$pkg"; break; fi
+      done <"$info/$pkg.list"
+    fi
+  done < <(dpkg-query -W -f='${db:Status-Status} ${binary:Package}\n' 2>/dev/null | awk '$1 == "installed" { print $2 }')
+  return 0
+}
+damaged_files_owners() {  # prints the packages that own files which are empty although they should not be
   local diverted
   # A diverted file was replaced on purpose, by another package or the admin, so it is left
   # alone (the "usr-is-merged" diversions only move files and do not count).
@@ -205,20 +261,30 @@ damaged_packages() {  # prints the packages that own such files, one per line
         owners[p] = owners[p] " " pkg
       }
       END { for (p in owners) if (!(p in meant_empty)) print substr(owners[p], 2) }
-    ' - /var/lib/dpkg/info/*.md5sums | tr ' ' '\n' | sort -u
+    ' - /var/lib/dpkg/info/*.md5sums | tr ' ' '\n'
 }
+damaged_packages() {  # prints every package that needs reinstalling, one per line
+  { damaged_dpkg_records || true; damaged_files_owners || true; } | sort -u
+}
+
+# Reinstalls the packages damaged_packages finds; checks again afterwards. Never stops the install.
 repair_damaged_packages() {
   local pkgs=() pkg failed=()
   mapfile -t pkgs < <(damaged_packages || true)
   (( ${#pkgs[@]} )) || return 0
-  warn "Some system files are empty although they should not be. That happens when the Pi loses"
-  warn "power while writing (unplugged without shutting down) or when its SD card is wearing out."
+  warn "Some system files, or the records of them, are empty or missing. That happens when the Pi"
+  warn "loses power while writing (unplugged without shutting down) or when its SD card is wearing out."
   info "Reinstalling the packages they belong to: ${pkgs[*]}"
   if ! apt_install --reinstall "${pkgs[@]}"; then
-    for pkg in "${pkgs[@]}"; do apt_install --reinstall "$pkg" || failed+=("$pkg"); done
+    # one that cannot be fetched again (a package from outside the sources) must not stop the rest
+    for pkg in "${pkgs[@]}"; do apt_install --reinstall "$pkg" || apt_install "$pkg" || failed+=("$pkg"); done
   fi
-  if (( ${#failed[@]} )); then
-    warn "Could not repair: ${failed[*]} (see the apt errors above)."
+  mapfile -t pkgs < <(damaged_packages || true)
+  if (( ${#pkgs[@]} )); then
+    warn "Still damaged after reinstalling: ${pkgs[*]}"
+    warn "Try: sudo apt-get install --reinstall ${pkgs[*]}   (if that fails, flash the SD card again)"
+  elif (( ${#failed[@]} )); then
+    warn "Could not reinstall ${failed[*]} (see the apt errors above), but nothing is damaged now."
   else
     info "Repaired."
   fi
@@ -228,6 +294,40 @@ repair_damaged_packages() {
   fi
   warn "To keep this from happening, shut the Pi down with 'sudo poweroff' and wait until its green"
   warn "light stops blinking before you unplug it."
+}
+
+# Last line of defence, from the symptom: when a program cannot load one of its libraries the
+# loader names it, for example
+#   /usr/sbin/cupsd: error while loading shared libraries: /lib/aarch64-linux-gnu/libavahi-common.so.3: file too short
+# Reinstall the package that owns that library and look again. Returns 1 if one stays broken.
+repair_unloadable_libraries() {  # repair_unloadable_libraries <program>...
+  local prog bin out lib owner _ last=""
+  for _ in 1 2 3 4 5 6 7 8; do
+    lib=""
+    for prog in "$@"; do
+      bin=$(command -v "$prog" 2>/dev/null) || continue
+      out=$(ldd "$bin" 2>&1 || true)
+      lib=$(sed -n 's/^.*error while loading shared libraries: \(\/[^:]*\): \(file too short\|invalid ELF header\)$/\1/p' <<<"$out")
+      lib=${lib%%$'\n'*}
+      [[ -z $lib ]] || break
+    done
+    [[ -n $lib ]] && lib=$(readlink -f "$lib" 2>/dev/null || echo "$lib")  # the file behind the library's name
+    [[ -n $lib ]] || return 0
+    if [[ $lib == "$last" ]]; then
+      warn "$lib is still unusable after reinstalling its package. Flash the SD card again if this keeps happening."
+      return 1
+    fi
+    last=$lib
+    owner=$(dpkg -S "$lib" 2>/dev/null) || owner=""
+    owner=${owner%%: *}
+    if [[ -z $owner || $owner == *", "* ]]; then
+      warn "$lib is unusable and no package is known to own it. Find it with: dpkg -S ${lib##*/}"
+      return 1
+    fi
+    warn "$lib cannot be loaded (empty or damaged); reinstalling $owner"
+    apt_install --reinstall "$owner" || { warn "Could not reinstall $owner (see the apt errors above)."; return 1; }
+  done
+  return 1
 }
 
 # Installs optional packages one at a time, so one that cannot be installed (for example a
@@ -249,6 +349,10 @@ install_optional() {  # install_optional [--no-install-recommends] pkg...
 # ------------------------------------------------------------------ 2. CUPS
 start_cups() {
   say "Starting CUPS"
+  repair_unloadable_libraries cupsd || true  # if one stays broken, wait_for_cups shows the error
+  # A start that failed earlier (for example on a library that was empty) is remembered, and
+  # after a few failures systemd refuses new starts for a while: forget it.
+  systemctl reset-failed cups.service cups.socket cups.path 2>/dev/null || true
   systemctl enable --now cups || true  # if it fails, wait_for_cups shows why
   # cups-browsed auto-discovers network printers and listens on the network; this
   # box only needs its own USB printer, so keep it off.
@@ -603,6 +707,8 @@ setup_printers() {
 # the local subnet ("@LOCAL"), only allows printing, and keeps administration local to this machine.
 share_printers() {
   say "Sharing the printers on your network"
+  repair_unloadable_libraries avahi-daemon || true
+  systemctl reset-failed avahi-daemon.service avahi-daemon.socket 2>/dev/null || true
   systemctl enable --now avahi-daemon 2>/dev/null ||
     warn "avahi-daemon is not running: devices will not find the printers by themselves (they can still add them by address)"
   local name uri queue ok _ queues=() shared=()
@@ -736,7 +842,7 @@ USB Wi-Fi Print Server, installer $VERSION, on $(hostname):
   - sets up every USB printer that is plugged in and switched on, and shares it on your network
   - starts a web page on port $PORT to print and scan from any device, also after every reboot
   - repairs what would stop the install, if it finds any: an unfinished package install, or
-    system files a power cut left empty (by reinstalling their packages)$updates_line
+    system files a power cut left empty or damaged (by reinstalling their packages)$updates_line
   Printers that are already set up are left as they are.$reset_line
 
 EOF

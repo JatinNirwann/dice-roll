@@ -107,9 +107,10 @@ Pi's CUPS converts it for the printer.
 
 - `install.sh` contains everything: the installer logic and, near the bottom (`write_app`),
   the small Flask web app (`app.py`) and its page (`index.html`). Edit them there.
-- Before installing anything, it repairs what would stop the install: it finishes a package
-  install that was cut off, reinstalls packages whose files a power cut left empty, and on
-  Ubuntu adds the `<release>-updates` package source if it is missing.
+- Before installing anything, it repairs what would stop the install: it waits for a package
+  install that is already running (Ubuntu's automatic updates), finishes one that was cut off,
+  reinstalls packages whose files or records a power cut left empty or missing, and on Ubuntu
+  adds the `<release>-updates` package source if it is missing.
 - The web app saves an upload to a temp file, hands it to CUPS with `lp` for the chosen
   printer, and deletes it. Printing, drivers and format conversion are all done by CUPS; the
   page only offers the options (color, two-sided) the chosen printer's driver supports.
@@ -173,19 +174,30 @@ sudo bash install.sh
 
 **"CUPS did not start", with `error while loading shared libraries: ... file too short` or
 `... is empty, not checked`.** Some system files are empty: the Pi lost power while they were
-being written (it was unplugged without shutting down), or its SD card is wearing out. Run
-`sudo bash install.sh` again: it finds packages with files that are empty although they should
-not be, and reinstalls them. To fix one by hand, find the package that owns the file and
-reinstall it:
+being written (it was unplugged without shutting down, for example during the first start after
+flashing, when Ubuntu installs packages), or its SD card is wearing out. The same power cut
+often damages the records dpkg keeps of those packages as well, so `dpkg -S` and similar tools
+may not work on them. Run `sudo bash install.sh` again (version 2026-12-17.4 or later): it finds
+empty files, packages whose records are missing or empty, and libraries a program cannot load,
+and reinstalls the packages they belong to. To fix the usual case by hand, reinstall by name,
+which needs no records, and restart CUPS:
 
 ```bash
-dpkg -S /usr/lib/aarch64-linux-gnu/libavahi-common.so.3   # prints the package, e.g. libavahi-common3
-sudo apt install --reinstall libavahi-common3
+sudo apt-get install --reinstall avahi-daemon libavahi-common3 libavahi-core7 libavahi-client3 libdaemon0 libnss-mdns
+sudo systemctl reset-failed cups cups.socket cups.path
+sudo systemctl restart cups
+lpstat -r                          # "scheduler is running" means it worked
 ```
 
 To keep it from happening again, shut the Pi down with `sudo poweroff` and wait for the green
 light to stop blinking before unplugging it, and use a proper power supply (the official one
-for your Pi model). If files keep getting damaged, replace the SD card.
+for your Pi model). After flashing a fresh card, give the Pi a few minutes to finish its first
+start before you unplug it. If files keep getting damaged, replace the SD card.
+
+**"dpkg frontend lock was locked by another process".** Another program is installing packages;
+on a fresh Ubuntu that is usually its automatic updates, which can take a long while on a Pi.
+The installer waits for it (up to an hour) and then carries on. To see what it is:
+`ps aux | grep -E 'apt|dpkg|unattended'`. Do not switch the Pi off meanwhile.
 
 **A printer is missing from the page.** Check it is plugged in and switched on, then run
 `sudo bash install.sh` again: it adds printers that are not set up yet. If it still does not
