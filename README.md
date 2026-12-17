@@ -26,6 +26,20 @@ sudo bash install.sh
 Get the file onto the Pi either with `git clone https://github.com/JatinNirwann/dice-roll.git`
 or by copying just that file, e.g. `scp install.sh pi@raspberrypi.local:` from your PC.
 
+Or download and run it in one line, straight from GitHub (this works while the repository is
+public; a private one answers `404` to `curl`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/refs/heads/claude/determined-johnson-8li62j/install.sh | sudo bash
+```
+
+With a clone of a private repository, the one line is `git -C <clone> pull && sudo bash <clone>/install.sh`.
+
+Either way, the script first shows what it is about to do and asks **Continue? [y/N]**; nothing
+changes unless you answer `y`. To answer yes in advance (e.g. from another script), add
+`--yes`; when piping from `curl`, options go after `bash -s --`, e.g.
+`... | sudo bash -s -- --yes --port 9100`.
+
 The script installs CUPS and the printer drivers, finds every USB printer and sets each one up
 with its maker's driver for that exact model (see *How it works*), shares them on your network,
 and starts the web page as a service that comes back after every reboot. The first run
@@ -41,6 +55,7 @@ change), and only new ones are added.
 | `--port N` | Port of the web page. Default **9080**. The script stops early if the port is already taken. |
 | `--office` | Also install LibreOffice so Word / Excel / PowerPoint files can be printed. Large download, and conversions are slow on a Pi. |
 | `--reset-printer` | Remove the setup of every USB printer and set up the ones connected now again (e.g. after replacing a printer). Printers that are not connected at that moment are removed. |
+| `--yes` | Do not ask for confirmation before installing. |
 
 ## Print from the web page
 

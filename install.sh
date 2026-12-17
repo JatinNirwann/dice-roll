@@ -2,7 +2,11 @@
 #
 # USB Wi-Fi Print Server - single-file installer for Raspberry Pi OS / Debian / Ubuntu.
 #
-#   sudo bash install.sh [--office] [--port 9080] [--reset-printer]
+#   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--yes]
+#
+# or straight from GitHub (it asks before changing anything):
+#
+#   curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/refs/heads/claude/determined-johnson-8li62j/install.sh | sudo bash
 #
 # This one file is everything, including the web app (see write_app at the bottom).
 # Copy it to the Raspberry Pi, run it, and it:
@@ -27,6 +31,7 @@ SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
 PORT=9080
 OFFICE=0
 RESET_PRINTER=0
+ASSUME_YES=0
 
 # Canon's own Linux driver (UFR II / UFRII LT), for Canon lasers no open-source driver supports,
 # such as the i-SENSYS / imageCLASS MF3010. Downloaded from Canon only when such a printer is
@@ -49,7 +54,10 @@ Usage: sudo bash install.sh [options]
   --port N          port for the web page (default $PORT)
   --reset-printer   remove the setup of every USB printer and set up the ones that are
                     connected now again (e.g. after replacing a printer)
+  -y, --yes         do not ask for confirmation before installing
   -h, --help        show this help
+
+From GitHub, options go after "bash -s --":  curl -fsSL <url> | sudo bash -s -- --yes
 EOF
 }
 
@@ -108,7 +116,8 @@ apt_install() {
 # packages that need those libraries ("unmet dependencies ... but ... is to be installed").
 missing_updates_hint() {
   local codename
-  codename=$( (. /etc/os-release && echo "${VERSION_CODENAME:-}") 2>/dev/null )
+  # read just that line: sourcing the file would also define VERSION, which this script uses
+  codename=$(sed -n 's/^VERSION_CODENAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /etc/os-release 2>/dev/null || true)
   [[ -n $codename ]] || return 0
   apt-cache policy 2>/dev/null | grep -q " $codename-updates/" && return 0
   warn "Your package sources do not include '$codename-updates', which this system's installed"
@@ -599,6 +608,30 @@ wait_for_web() {
   return 1
 }
 
+# Says what is about to happen and asks first. The answer is read from the terminal, which also
+# works when this script is piped into bash from curl (bash's input is then the script itself).
+confirm() {
+  (( ASSUME_YES )) && return 0
+  if ! (exec </dev/tty) 2>/dev/null; then
+    die "there is no terminal to ask for confirmation on. To install without asking, add --yes (from curl: ... | sudo bash -s -- --yes)"
+  fi
+  cat <<EOF
+
+USB Wi-Fi Print Server, installer $VERSION, on $(hostname):
+  - installs CUPS, printer drivers (the printer maker's own where one is needed) and a web app
+  - sets up every USB printer that is plugged in and switched on, and shares it on your network
+  - starts a web page on port $PORT to print and scan from any device, also after every reboot
+  Printers that are already set up are left as they are.$( ((RESET_PRINTER)) && printf '\n  --reset-printer: every USB printer setup is removed and set up again.' )
+
+EOF
+  local answer=""
+  read -r -p "Continue? [y/N] " answer </dev/tty || true
+  case ${answer,,} in
+    y|yes) ;;
+    *) printf 'Cancelled. Nothing was changed.\n'; exit 1 ;;
+  esac
+}
+
 # ------------------------------------------------------------------ run it
 main() {
   local args=("$@")  # kept for the sudo re-exec below; the parser consumes $@
@@ -606,6 +639,7 @@ main() {
     case $1 in
       --office) OFFICE=1 ;;
       --reset-printer|--reset-printers) RESET_PRINTER=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
@@ -615,10 +649,12 @@ main() {
 
   if ! [[ $PORT =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then die "invalid port: $PORT"; fi
   if [[ $EUID -ne 0 ]]; then
-    if [[ ! -f $0 ]] || ! command -v sudo >/dev/null; then die "run this as root: sudo bash install.sh"; fi
+    # Piped from curl there is no file to re-run with sudo: the pipe has to end in "sudo bash".
+    if [[ ! -f $0 ]] || ! command -v sudo >/dev/null; then die "run this as root: sudo bash install.sh (from curl: ... | sudo bash)"; fi
     exec sudo bash "$0" ${args[@]+"${args[@]}"}
   fi
   command -v apt-get >/dev/null || die "this installer needs a Debian-based system (Raspberry Pi OS, Debian, Ubuntu)"
+  confirm
 
   # Fail early (before the long downloads) if the web port is taken. Our own service from an
   # earlier run is stopped first so a re-run does not trip over itself.
