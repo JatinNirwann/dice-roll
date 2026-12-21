@@ -10,8 +10,8 @@ Turn USB printers into network printers with a Raspberry Pi. Plug the printers i
   JPG or as one PDF.
 
 **Label and barcode printers** (TSC, Zebra and similar, such as the TSC TE244) work too: they are
-recognised by their model, and the web page prints PDFs and images on their labels (see
-*Label printers*).
+recognised by their model, and the web page prints PDFs and images on their labels, and ready-made
+**air cargo (AWB) labels** with a barcode (see *Label printers*).
 
 ```
 [ PC / phone ] --Wi-Fi/LAN--> [ Raspberry Pi: web page + shared printers ] --USB--> [ printer 1 ]
@@ -96,12 +96,13 @@ choose a file. Instead of Pages / Color / Sides you get a preview of the label a
 
 | Setting | What it does |
 | --- | --- |
-| **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (4 × 6 inch, the usual shipping label); also 100 × 75 mm (4 × 3 inch), 100 × 100, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, or *Other size…* for any width × height. |
+| **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (the usual shipping label); also 4 × 6 inch, 100 × 100 mm, 100 × 75 mm, 4 × 3 inch, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, or *Other size…* for any width × height. Labels sold as "4 × 3" are usually **100 × 75 mm**, which is a little *narrower* than 4 × 3 inch (101.6 × 76.2 mm): choose 100 × 75 mm for them, or the right border is cut off. |
 | **Label stock** | *Gaps between labels* (the usual kind), *Black mark on back*, or a *Continuous roll*. |
 | **Darkness** | The printer's own setting, or lighter / darker. |
-| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. |
+| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. It applies to the test label and the air cargo label too. |
 | **Cut off blank margins** | Crops the white around the artwork so it fills the label: an A4 PDF holding a small shipping label prints as that label. On by default. |
 | **Photo mode** | Prints shades of grey as dots, for photos. Leave it off for text, barcodes and QR codes, which are sharpest without it. |
+| **Adjust position** | *Move right* and *Move down*, in millimetres (−10 to 10, minus moves left / up; 0.1 mm steps). Shifts everything the printer prints (files, test label, air cargo labels), for a label stock that sits a little off the printer's own zero point: if the right border is cut off and the left one is fine, move the print to the left a little (for example −0.5), and check with *Print test label*. Whatever falls outside the label is cut off, never printed on the next one. The preview shows the shift, and the page opens this section by itself when a shift is set. |
 | **Advanced** | The printer language and resolution, if the detected ones are wrong, and the size of the gap between labels. |
 
 Supported files: PDF, images (PNG, JPG, GIF, BMP, TIFF, WebP), printer command files (below) and, with
@@ -110,11 +111,18 @@ Supported files: PDF, images (PNG, JPG, GIF, BMP, TIFF, WebP), printer command f
 example a label exported from your shipping software, are sent to the printer exactly as they are
 and are not previewed. A `.txt` file is only treated that way if it looks like printer commands.
 
+**Pages.** To print only some pages of a PDF (or of a multi-page TIFF), type them in the *Pages* box:
+`3` is page 3, `1-3` is pages 1 to 3, and `1-3, 5, 8-10` is pages 1, 2, 3, 5, 8, 9 and 10. They print in the
+order of the document, each once, however you write them. Empty means all pages. The range applies to every file
+you chose; a single image is its own page 1, and printer command files ignore it. The preview shows the first
+page you chose. If you choose more than 50 pages, the page says so (it does not cut the job off silently):
+print up to 50 at a time, for example `1-50` and then `51-100`. Paper printers take the same notation.
+
 **The first time**, press **Print test label**. It prints a label with a border, rulers, an arrow
 marked TOP and the size, so you can see at once whether size, position and direction are right: the
 border should show on all four sides of *one* label, and TOP should be at the top. If it comes out
 upside down, set *Rotate* to 180°. If it runs over two labels or its border is cut off, the size is
-wrong (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
+wrong, or the print needs a small *Adjust position* shift (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
 press **Calibrate**: the printer feeds a few labels to measure them (TSPL and ZPL printers; there is
 nothing to calibrate on a continuous roll).
 
@@ -142,6 +150,40 @@ by its address on that PC (see *Print directly from your devices*) and choose th
 driver there, for example TSC's for the TE244, not a generic one. The data it produces goes through the Pi to
 the printer untouched. Phones and tablets cannot print to a label printer, because they send PDF or
 pictures, which it cannot read: use the web page from the phone's browser instead.
+
+### Air cargo (AWB) labels
+
+Instead of *A file*, choose **Air cargo label** above the form: the page draws the label itself (airline
+name, a Code 128 barcode, the air waybill number, destination, origin, number of pieces, weight, HAWB number
+and your company name) and prints it on the label printer, one label for each box. The preview next to the
+form is the label as it prints. It is made for a wide label such as 100 × 75 mm (other sizes work: the label is
+scaled to fit, but on a tall one it prints small, and the page says so).
+
+| Field | What to enter |
+| --- | --- |
+| **Airline code** | The 3 digits at the start of the air waybill number, e.g. `141`. The name of an airline you printed before is filled in for you (and the code, if you type the name first). |
+| **Airline name** | Printed at the top, e.g. `FLY DUBAI` (up to 40 characters). Optional. |
+| **AWB number** | The 8 digits that follow the airline code, e.g. `1234 5675`. The whole 11 digits (`141-1234 5675`) can be pasted into it: the first 3 go to *Airline code*. The check digit is not verified. |
+| **Destination**, **Origin** | Airport codes, e.g. `DXB`, `BOM` (up to 12 characters, printed in capitals). Optional. |
+| **Total no. of pkts** | The number of boxes in the shipment, 1 to 99999. |
+| **Gross weight (KGS)** | e.g. `250` or `125.5`. Optional. |
+| **HAWB number**, **Company name** | Optional text for the bottom of the label. The company names you print are remembered. |
+| **Print labels from / to** | Which of the boxes to print, e.g. 25 to 30 for a reprint (all of them, if empty). |
+| **Serialization**, **Box serial** | Off: every label of the shipment is the same, and the barcode ends with the total number of pieces. *Serialization* on: the barcode of each label ends with that label's box number. *Box serial* on: each label also shows "BOX 3 / 10". Switch both on for numbered boxes. |
+| **Copies** | Copies of each label. |
+
+The barcode holds 16 digits: airline code, the 8 digits of the AWB number, and a 5-digit number (the total
+number of pieces, or the box number with *Serialization*), for example `141 12345675 00010`.
+Please compare these labels with what you are used to (or with your old label program's output) before you
+rely on them: the layout and the way *Serialization* and *Box serial* work are modelled on screenshots of
+a Windows label program and may differ in detail from yours. The page prints up to 1000 labels at a time when they differ from
+each other (serialized) and up to 10000 identical ones. Identical labels are sent to the printer once, with a
+repeat count, so even a big job is quick.
+
+The airline names and companies you print are kept in `/var/lib/usb-wifi-print/airline.json`, for example
+`{"airlines": {"141": "FLY DUBAI"}, "companies": ["My Company Ltd"]}`. The page offers them again next time
+(`141` is the only entry to begin with). Edit the file to correct or add entries: it is read again at once, and
+running the installer again leaves it alone.
 
 ## Scan from the web page
 
@@ -205,7 +247,12 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   (TSPL `BITMAP`, ZPL `^GFA`, EPL `GW`, together with the label size, gap or mark, darkness and number of
   copies) and sent with `lp -o raw`, so CUPS passes it on unchanged. The language comes from the `CMD:` field of the
   printer's IEEE 1284 device id; where it is missing, from the maker (TSC: TSPL; Zebra and Eltron: ZPL, or EPL for the old
-  LP / TLP 2xxx models).
+  LP / TLP 2xxx models). The *Pages* range is handed to Ghostscript, which draws only those pages; the
+  *Adjust position* shift moves each finished bitmap by whole printer dots before it is sent, so the preview
+  and the print are the same picture. The test label and the air cargo label are drawn by the web app with
+  Pillow (text in Liberation Sans, package `fonts-liberation`, with DejaVu as a fallback) and the Code 128 barcode is
+  encoded by the app itself; a serialized job is drawn and written one label at a time, so even 1000 labels need
+  little memory.
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
 - Scanning runs SANE's `scanimage`. The web app's user is in the `scanner` group, which SANE
   allows to open supported USB scanners. Scanned pages are kept for 2 hours in the service's
@@ -318,6 +365,13 @@ size…* if it is not in the list) and press **Calibrate**, then print the test 
 the test label have a tick every 10 mm: hold a ruler against them. If they are not 10 mm apart, the
 *Resolution* under *Advanced* is wrong.
 
+**Only the right (or left, top, bottom) border is cut off, the rest is fine.** The size is nearly right:
+"4 × 3" labels are usually 100 × 75 mm, not 4 × 3 inch (101.6 × 76.2 mm), so choose **100 × 75 mm**. If a border
+is still cut off, open **Adjust position** and move the print away from that edge by a few tenths of a millimetre:
+*Move right* −0.5 if the right border is cut (+0.5 for the left one), *Move down* −0.5 for the bottom
+(+0.5 for the top). Then press **Print test label** again, and repeat until all four sides of the border show.
+The setting is remembered for that printer, and it applies to files and air cargo labels as well.
+
 **A thin light line runs along the print**, for example through the black square of the test label. That
 is the printer, not the software: a wrinkle in the ribbon, or dirt on the print head. Thread the ribbon
 again so that it lies flat, and clean the print head with a cotton swab and isopropyl alcohol while the
@@ -325,8 +379,12 @@ printer is off and cool.
 
 **A label comes out upside down, shifted, or cut off at an edge.** Upside down: set *Rotate* to 180°. Shifted
 or cut off at the top or bottom: the *Label size* or *Label stock* does not match the roll, or the printer has
-not been calibrated for it (press **Calibrate**). Cut off at the side: the label is wider than the print head
-(the page warns about that), or the artwork is wider than the label.
+not been calibrated for it (press **Calibrate**); if only a millimetre or so is missing, use *Adjust position*
+(see above). Cut off at the side: the label is wider than the print head (the page warns about that), or the
+artwork is wider than the label, or the print sits a little off to one side (*Adjust position*).
+
+**"This file has more than 50 pages to print."** A label job holds at most 50 labels. Choose a part of the
+file with the *Pages* box (for example `1-50`, then `51-100`).
 
 **A label printer skips labels, feeds blank ones, or stops in the wrong place.** *Label stock* must be right
 for the roll (gaps, black mark or continuous), and the printer has to measure that roll: press **Calibrate**.

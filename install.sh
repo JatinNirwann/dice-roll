@@ -25,7 +25,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-21.2
+VERSION=2026-12-21.3
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -105,9 +105,9 @@ install_packages() {
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
-  #   fonts-dejavu-core   - the text on the test label of a label printer
+  #   fonts-dejavu-core, fonts-liberation - the text on test labels and air cargo labels of a label printer
   local failed=0
-  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon fonts-dejavu-core || failed=1
+  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon fonts-dejavu-core fonts-liberation || failed=1
 
   # Scanning, also optional:
   #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
@@ -1192,6 +1192,7 @@ the app turns the file into a bitmap of one label and sends it in the printer's 
 If the machine has a scanner (SANE's `scanimage`), the page can also scan pages and save them
 as JPG or PDF.
 """
+import functools
 import glob
 import io
 import json
@@ -1225,7 +1226,7 @@ OFFICE_TYPES = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx"
 SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
 ALLOWED_TYPES = DIRECT_TYPES | (OFFICE_TYPES if SOFFICE else set())
 
-PAGES_RE = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
+PAGES_RE = re.compile(r"[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*\Z")  # 1-3,5
 SIDES = {
     "one": "one-sided",
     "long": "two-sided-long-edge",
@@ -1410,6 +1411,7 @@ DEFAULT_LABEL = {
     "dither": False,                        # dots for photos, instead of sharp black and white
     "language": "",                         # "": as detected; or "tspl", "zpl", "epl"
     "dpi": 0,                               # 0: as detected
+    "shift_x_mm": 0.0, "shift_y_mm": 0.0,   # moves everything right / down (negative: left / up), when the printer starts a bit off
 }
 
 settings_lock = threading.Lock()
@@ -1495,6 +1497,8 @@ SETTING_PARSERS = {
     "dither": parse_flag,
     "language": one_of(("",) + tuple(LANGUAGES), "printer language"),
     "dpi": parse_dpi,
+    "shift_x_mm": number_in(-10, 10, "Move right"),
+    "shift_y_mm": number_in(-10, 10, "Move down"),
 }
 
 
@@ -1567,18 +1571,54 @@ def to_gray(im):
     return im.convert("L")
 
 
-def image_pages(path, ext):
+def parse_page_ranges(text):
+    """"1-3, 5" -> [(1, 3), (5, 5)]: in order, without overlaps. None for no range: every page."""
+    text = re.sub(r"\s+", "", str(text or ""))
+    if not text:
+        return None
+    if not PAGES_RE.match(text):
+        raise LabelError("Pages must look like 1-3,5.")
+    runs = []
+    for part in text.split(","):
+        first, _, last = part.partition("-")
+        first, last = int(first), int(last or first)
+        if first < 1 or last < first:
+            raise LabelError("Pages must look like 1-3,5.")
+        runs.append((first, last))
+    runs.sort()
+    merged = [runs[0]]
+    for first, last in runs[1:]:
+        if first <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], last))
+        else:
+            merged.append((first, last))
+    return merged
+
+
+def too_many_pages():
+    return LabelError("This file has more than %d pages to print. Choose up to %d of them with the Pages box, "
+                      "for example 1-%d." % (LABEL_MAX_PAGES, LABEL_MAX_PAGES, LABEL_MAX_PAGES))
+
+
+def image_pages(path, ext, runs=None):
+    """The pages of an image file (a TIFF can hold several) that the page range selects, as grayscale images."""
     if Image is None:
         raise LabelError("Printing images on a label printer needs the python3-pil package. Run install.sh again.")
     try:
         with Image.open(path) as im:
             if im.width * im.height > 60_000_000:
                 raise LabelError("This image is too large (the limit is 60 megapixels).")
-            frames = min(getattr(im, "n_frames", 1), LABEL_MAX_PAGES) if ext in ("tif", "tiff") else 1
+            count = getattr(im, "n_frames", 1) if ext in ("tif", "tiff") else 1
+            numbers = [n for first, last in (runs or [(1, count)]) for n in range(first, min(last, count) + 1)]
+            if not numbers:
+                raise LabelError("This file has %s, so there is nothing to print for the pages you chose."
+                                 % ("%d pages" % count if count > 1 else "one page"))
+            if len(numbers) > LABEL_MAX_PAGES:
+                raise too_many_pages()
             pages = []
-            for i in range(frames):
-                im.seek(i)
-                pages.append(to_gray(ImageOps.exif_transpose(im) if i == 0 else im))
+            for n in numbers:
+                im.seek(n - 1)
+                pages.append(to_gray(ImageOps.exif_transpose(im) if n == 1 else im))
         return pages
     except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
         raise LabelError("Could not read this image: %s" % (str(exc) or type(exc).__name__)) from None
@@ -1602,8 +1642,13 @@ def render_pdf(path, dpi, tmp, tag, first, last):
         raise LabelError("Drawing the PDF took too long.") from None
     files = sorted(glob.glob(os.path.join(folder, "p*.png")))
     if not files:
-        reason = ((r.stderr or r.stdout).strip().splitlines() or ["no pages"])[-1]
-        raise LabelError("Could not read this PDF: " + reason[:160])
+        output = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+        lines = [x.strip() for x in output.splitlines() if x.strip()]
+        count = re.search(r"number of pages in the file: (\d+)", output)
+        if r.returncode == 0 and count and int(count.group(1)) > 0 and "Error" not in output:
+            return []  # a good PDF, which just has fewer pages than the first one asked for
+        error = next((re.sub(r"^\*+\s*Error:\s*", "", x) for x in lines if "Error" in x), None)
+        raise LabelError("Could not read this PDF: " + (error or (lines[-1] if lines else "no pages"))[:160])
     pages = []
     for f in files:
         with Image.open(f) as im:
@@ -1643,6 +1688,39 @@ def fit_scale(size, w, h, dpi):
     return scale
 
 
+def shift_sheet(sheet, s, w, h, dpi):
+    """The label moved by the shift settings (millimetres: right and down, negative for left and up).
+    Printers start a millimetre or so off now and then; this puts the label back in place. What moves
+    past an edge is cut off, and the padding dots after the label's width stay white."""
+    dx = round(s["shift_x_mm"] * dpi / 25.4)
+    dy = round(s["shift_y_mm"] * dpi / 25.4)
+    if not dx and not dy:
+        return sheet
+    moved = Image.new("1", sheet.size, 255)
+    moved.paste(sheet.crop((0, 0, w, h)), (dx, dy))
+    if moved.width > w:
+        moved.paste(255, (w, 0, moved.width, h))
+    return moved
+
+
+def canvas_size(s, w, h):
+    """The size to draw a label at, so that it fits after the Rotate setting has turned it."""
+    return (h, w) if s["rotate"] in (90, 270) else (w, h)
+
+
+def placed(draw, s, w, h, dpi):
+    """A label that code draws itself (the test label, the air cargo label): `draw(width, height)` gives
+    a grayscale image of that size. It is drawn the right way round for the Rotate setting, then turned,
+    padded to whole bytes, made black and white and moved by the shift settings."""
+    turn = s["rotate"] if s["rotate"] in (90, 180, 270) else 0
+    art = draw(*canvas_size(s, w, h))
+    if turn:
+        art = turned(art, turn)
+    sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
+    sheet.paste(art, (0, 0))
+    return shift_sheet(sheet.point(lambda v: 255 if v >= 128 else 0, "1"), s, w, h, dpi)
+
+
 def compose(content, s, w, h, dpi):
     """One label: the artwork scaled to fit and centred on white, as a black-and-white image
     padded on the right to a whole number of bytes (those extra dots stay white)."""
@@ -1660,30 +1738,43 @@ def compose(content, s, w, h, dpi):
     sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
     sheet.paste(content, ((w - content.width) // 2, (h - content.height) // 2))
     if s["dither"]:
-        return sheet.convert("1")  # Floyd-Steinberg dots, for photos
-    return sheet.point(lambda v: 255 if v >= 128 else 0, "1")
+        sheet = sheet.convert("1")  # Floyd-Steinberg dots, for photos
+    else:
+        sheet = sheet.point(lambda v: 255 if v >= 128 else 0, "1")
+    return shift_sheet(sheet, s, w, h, dpi)
 
 
-def pdf_label_pages(path, s, w, h, dpi, tmp):
-    pages = []
-    for number, gray in enumerate(render_pdf(path, dpi, tmp, "a", 1, LABEL_MAX_PAGES), start=1):
-        content = label_content(gray, s, w, h)
-        scale = fit_scale(content.size, w, h, dpi)
-        if scale > 1.15:  # small artwork on a big page: draw the page again, larger, so that it stays sharp
-            dpi2 = min(1200, int(dpi * scale) + 1)
-            if gray.width * gray.height * (dpi2 / dpi) ** 2 <= LABEL_MAX_PIXELS:
-                content = label_content(render_pdf(path, dpi2, tmp, "b%d" % number, number, number)[0], s, w, h)
-        pages.append(compose(content, s, w, h, dpi))
+def pdf_label_pages(path, runs, s, w, h, dpi, tmp):
+    pages, room = [], LABEL_MAX_PAGES + 1  # one more than is allowed, to notice a file that has too many
+    for i, (first, last) in enumerate(runs or [(1, room)]):
+        if room <= 0:
+            break
+        grays = render_pdf(path, dpi, tmp, "a%d" % i, first, min(last, first + room - 1))
+        room -= len(grays)
+        for number, gray in enumerate(grays, start=first):
+            content = label_content(gray, s, w, h)
+            scale = fit_scale(content.size, w, h, dpi)
+            if scale > 1.15:  # small artwork on a big page: draw the page again, larger, so that it stays sharp
+                dpi2 = min(1200, int(dpi * scale) + 1)
+                if gray.width * gray.height * (dpi2 / dpi) ** 2 <= LABEL_MAX_PIXELS:
+                    again = render_pdf(path, dpi2, tmp, "b%d" % number, number, number)
+                    if again:
+                        content = label_content(again[0], s, w, h)
+            pages.append(compose(content, s, w, h, dpi))
+    if not pages:
+        raise LabelError("This PDF has none of the pages you chose.")
+    if len(pages) > LABEL_MAX_PAGES:
+        raise too_many_pages()
     return pages
 
 
-def label_pages(path, ext, s, w, h, dpi, tmp):
-    """One black-and-white image per label for a PDF or image file."""
+def label_pages(path, ext, s, w, h, dpi, tmp, runs=None):
+    """One black-and-white image per label for a PDF or image file; `runs` (see parse_page_ranges) chooses the pages."""
     if Image is None:
         raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
     if ext == "pdf":
-        return pdf_label_pages(path, s, w, h, dpi, tmp)
-    return [compose(label_content(gray, s, w, h), s, w, h, dpi) for gray in image_pages(path, ext)]
+        return pdf_label_pages(path, runs, s, w, h, dpi, tmp)
+    return [compose(label_content(gray, s, w, h), s, w, h, dpi) for gray in image_pages(path, ext, runs)]
 
 
 # ---- the printer languages (checked against TSC's TSPL manual and the CUPS label filter)
@@ -1691,7 +1782,7 @@ def mm_text(value):
     return ("%.2f" % value).rstrip("0").rstrip(".")
 
 
-def tspl_job(pages, w, h, s, copies):
+def tspl_chunks(pages, w, h, s, copies):
     """TSPL / TSPL2 (TSC and many other label printers). BITMAP data: a 0 bit is a printed dot."""
     wbytes = (w + 7) // 8
     head = ["SIZE %s mm,%s mm" % (mm_text(s["width_mm"]), mm_text(s["height_mm"])),
@@ -1700,35 +1791,31 @@ def tspl_job(pages, w, h, s, copies):
             "REFERENCE 0,0"]
     if s["darkness"] is not None:
         head.append("DENSITY %d" % s["darkness"])
-    out = bytearray(("\r\n".join(head) + "\r\n").encode())
+    yield ("\r\n".join(head) + "\r\n").encode()
     for page in pages:
-        out += b"CLS\r\nBITMAP 0,0,%d,%d,0," % (wbytes, h) + page.tobytes() + b"\r\nPRINT 1,%d\r\n" % copies
-    return bytes(out)
+        yield b"CLS\r\nBITMAP 0,0,%d,%d,0," % (wbytes, h) + page.tobytes() + b"\r\nPRINT 1,%d\r\n" % copies
 
 
-def zpl_job(pages, w, h, s, copies):
+def zpl_chunks(pages, w, h, s, copies):
     """ZPL II (Zebra and the many printers that copy it). ^GFA data: a 1 bit is a printed dot."""
     wbytes = (w + 7) // 8
     tracking = {"gap": "^MNY", "mark": "^MNM", "continuous": "^LL%d\n^MNN" % h}[s["media"]]
-    out = []
     for page in pages:
         data = page.tobytes().translate(INVERT)
         if s["darkness"] is not None:
-            out.append("~SD%02d" % (s["darkness"] * 2))  # ZPL's darkness goes from 0 to 30
-        out.append("^XA\n^PON\n^PW%d\n^LH0,0\n%s\n^PQ%d,0,0,N\n^FO0,0^GFA,%d,%d,%d,%s^FS\n^XZ"
-                   % (w, tracking, copies, len(data), len(data), wbytes, data.hex().upper()))
-    return ("\n".join(out) + "\n").encode("ascii")
+            yield ("~SD%02d\n" % (s["darkness"] * 2)).encode()  # ZPL's darkness goes from 0 to 30
+        yield ("^XA\n^PON\n^PW%d\n^LH0,0\n%s\n^PQ%d,0,0,N\n^FO0,0^GFA,%d,%d,%d,%s^FS\n^XZ\n"
+               % (w, tracking, copies, len(data), len(data), wbytes, data.hex().upper())).encode("ascii")
 
 
-def epl_job(pages, w, h, s, copies):
+def epl_chunks(pages, w, h, s, copies):
     """EPL2 (older Zebra / Eltron). GW data: a 0 bit is a printed dot. The label length is
     left to the printer, as CUPS' own driver does."""
     wbytes = (w + 7) // 8
     blank = b"\xff" * wbytes
-    out = bytearray()
     for page in pages:
         data = page.tobytes()
-        out += b"\nN\n"
+        out = bytearray(b"\nN\n")
         if s["darkness"] is not None:
             out += b"D%d\n" % s["darkness"]
         out += b"q%d\n" % (wbytes * 8)
@@ -1737,15 +1824,33 @@ def epl_job(pages, w, h, s, copies):
             if row != blank:
                 out += b"GW0,%d,%d,1\n" % (y, wbytes) + row + b"\n"
         out += b"P%d\n" % copies
-    return bytes(out)
+        yield bytes(out)
 
 
-def label_job(language, pages, w, h, s, copies):
-    build = {"tspl": tspl_job, "zpl": zpl_job, "epl": epl_job}.get(language)
+def label_chunks(language, pages, w, h, s, copies):
+    """The job in pieces (one label at a time, so that hundreds of labels need no memory to speak of).
+    `pages` can be any iterable of label images."""
+    build = {"tspl": tspl_chunks, "zpl": zpl_chunks, "epl": epl_chunks}.get(language)
     if build is None:
         raise LabelError("The command language of this printer is not known. Choose TSPL, ZPL or EPL under "
                          "Advanced, or send a file that already holds printer commands (.zpl, .tspl, .epl).")
     return build(pages, w, h, s, copies)
+
+
+def label_job(language, pages, w, h, s, copies):
+    return b"".join(label_chunks(language, pages, w, h, s, copies))
+
+
+def tspl_job(pages, w, h, s, copies):
+    return b"".join(tspl_chunks(pages, w, h, s, copies))
+
+
+def zpl_job(pages, w, h, s, copies):
+    return b"".join(zpl_chunks(pages, w, h, s, copies))
+
+
+def epl_job(pages, w, h, s, copies):
+    return b"".join(epl_chunks(pages, w, h, s, copies))
 
 
 def calibrate_job(language, s):
@@ -1770,14 +1875,21 @@ def looks_like_commands(path):
 
 
 # ---- test label
-FONT_FILES = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-              "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-              "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf")
+FONT_FILES = {  # the first one that exists is used
+    True: ("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+           "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+           "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+           "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+    False: ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
+}
 
 
-def label_font(size):
-    for path in FONT_FILES:
+@functools.lru_cache(maxsize=128)
+def label_font(size, bold=True):
+    for path in FONT_FILES[bool(bold)]:
         try:
             return ImageFont.truetype(path, size)
         except OSError:
@@ -1789,10 +1901,15 @@ def label_font(size):
 
 
 def test_page(printer, s, w, h, dpi, language):
-    """A label for checking the printer: its edges, which way is up, the size and the darkness."""
+    """A label for checking the printer: its edges, which way is up, the size and the darkness.
+    It follows the Rotate and shift settings, so that a change can be checked with it."""
+    return placed(lambda cw, ch: draw_test_page(printer, s, cw, ch, dpi, language), s, w, h, dpi)
+
+
+def draw_test_page(printer, s, w, h, dpi, language):
     px = dpi / 25.4
     h_mm = h / px
-    sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
+    sheet = Image.new("L", (w, h), 255)
     d = ImageDraw.Draw(sheet)
     line = max(2, round(0.3 * px))
     inset = round(1.5 * px)  # the border sits a little inside the edge, so a label that is a millimetre off still shows all four sides
@@ -1844,7 +1961,238 @@ def test_page(printer, s, w, h, dpi, language):
                     d.rectangle([left + c * cell, base + r * cell, left + (c + 1) * cell - 1, base + (r + 1) * cell - 1], fill=0)
         font = label_font(max(8, round(4 * px)))
         d.text((w - round(4 * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
-    return sheet.point(lambda v: 255 if v >= 128 else 0, "1")
+    return sheet
+
+
+# ---- air cargo label (a waybill label: the airline, the AWB number as a barcode, where the cargo goes)
+AIRLINE_FILE = os.path.join(STATE_DIR, "airline.json")  # airlines and companies used before: the page offers them again
+AIRLINE_DESIGN_MM = (100.0, 75.0)  # designed for a 4 x 3 inch label; other sizes scale it to fit
+AIRLINE_MAX_LABELS = 1000          # in one go
+AIRLINE_MAX_TOTAL = 10000          # in one go, copies included
+AIRLINE_NAME_MAX, AIRLINE_COMPANY_MAX = 40, 40
+AIRLINE_SEED = {"airlines": {"141": "FLY DUBAI"}, "companies": []}
+AIRLINE_KEEP = {"airlines": 300, "companies": 200}
+
+# Code 128: the widths of the bars and spaces of each symbol (bar, space, bar, space, bar, space): for the
+# digit pairs 00-99 of subset C and for the three other values (100-102) that a check symbol can have;
+# then the start symbol of subset C and the stop symbol.
+CODE128_WIDTHS = (
+    "212222 222122 222221 121223 121322 131222 122213 122312 132212 221213 "
+    "221312 231212 112232 122132 122231 113222 123122 123221 223211 221132 "
+    "221231 213212 223112 312131 311222 321122 321221 312212 322112 322211 "
+    "212123 212321 232121 111323 131123 131321 112313 132113 132311 211313 "
+    "231113 231311 112133 112331 132131 113123 113321 133121 313121 211331 "
+    "231131 213113 213311 213131 311123 311321 331121 312113 312311 332111 "
+    "314111 221411 431111 111224 111422 121124 121421 141122 141221 112214 "
+    "112412 122114 122411 142112 142211 241211 221114 413111 241112 134111 "
+    "111242 121142 121241 114212 124112 124211 411212 421112 421211 212141 "
+    "214121 412121 111143 111341 131141 114113 114311 411113 411311 113141 "
+    "114131 311141 411131"
+).split()
+CODE128_START_C, CODE128_STOP = "211232", "2331112"
+
+
+def code128c(digits):
+    """The modules (1: bar, 0: space) of the Code 128 barcode of a string of digits. Subset C holds two
+    digits in each symbol, which makes the barcode short enough to scan easily."""
+    if not digits or len(digits) % 2 or not (digits.isascii() and digits.isdigit()):
+        raise ValueError("an even number of digits is needed")
+    values = [int(digits[i:i + 2]) for i in range(0, len(digits), 2)]
+    check = (105 + sum(i * v for i, v in enumerate(values, start=1))) % 103
+    symbols = [CODE128_START_C] + [CODE128_WIDTHS[v] for v in values] + [CODE128_WIDTHS[check], CODE128_STOP]
+    return "".join(("1" if i % 2 == 0 else "0") * int(width) for symbol in symbols for i, width in enumerate(symbol))
+
+
+def read_master():
+    """The airlines (code -> name) and company names used before, most recent last / first."""
+    data = read_json(AIRLINE_FILE) or AIRLINE_SEED
+    airlines, companies = {}, []
+    if isinstance(data.get("airlines"), dict):
+        for code, name in data["airlines"].items():
+            if isinstance(code, str) and re.fullmatch(r"[0-9]{3}", code) and isinstance(name, str) and name.strip():
+                airlines[code] = name.strip()[:AIRLINE_NAME_MAX]
+    if isinstance(data.get("companies"), list):
+        for name in data["companies"]:
+            if isinstance(name, str) and name.strip() and name.strip()[:AIRLINE_COMPANY_MAX] not in companies:
+                companies.append(name.strip()[:AIRLINE_COMPANY_MAX])
+    return {"airlines": airlines, "companies": companies}
+
+
+def remember_master(code, name, company):
+    with settings_lock:
+        master = read_master()
+        if name:
+            master["airlines"].pop(code, None)
+            master["airlines"][code] = name
+            while len(master["airlines"]) > AIRLINE_KEEP["airlines"]:
+                master["airlines"].pop(next(iter(master["airlines"])))
+        if company:
+            master["companies"] = [company] + [c for c in master["companies"] if c.lower() != company.lower()]
+            del master["companies"][AIRLINE_KEEP["companies"]:]
+        write_json(AIRLINE_FILE, master)
+
+
+def airline_values(form, limit=True):
+    """The fields of the air cargo label from a form, checked and tidied. A LabelError says what to fix.
+    `limit` False skips the check of how many labels there are (the preview shows just one)."""
+    def field(key):
+        return re.sub(r"[\x00-\x1f\x7f]", "", str(form.get(key) or "")).strip()
+
+    def short(key, what, limit):
+        value = re.sub(r"\s+", " ", field(key))
+        if len(value) > limit:
+            raise LabelError("%s can have up to %d characters." % (what, limit))
+        return value
+
+    def whole(key, default, what):
+        raw = field(key)
+        if not raw:
+            return default
+        if not re.fullmatch(r"[0-9]{1,6}", raw):
+            raise LabelError("%s must be a whole number." % what)
+        return int(raw)
+
+    code = field("code")
+    if code and not re.fullmatch(r"[0-9]{3}", code):
+        raise LabelError("The airline code is 3 digits, for example 141.")
+    digits = re.sub(r"[^0-9]", "", field("awb"))  # "1234 5675", or the whole "141-1234 5675"
+    if len(digits) == 11:
+        if code and code != digits[:3]:
+            raise LabelError("The AWB number starts with %s, but the airline code is %s." % (digits[:3], code))
+        code, digits = digits[:3], digits[3:]
+    if len(digits) != 8:
+        raise LabelError("The AWB number is 8 digits (or 11 with the airline code in front).")
+    if not code:
+        raise LabelError("Enter the airline code: 3 digits, for example 141.")
+    pieces = whole("pieces", 0, "The total number of pieces")
+    if not 1 <= pieces <= 99999:
+        raise LabelError("The total number of pieces is a whole number from 1 to 99999.")
+    weight = field("weight")
+    if weight and not re.fullmatch(r"[0-9]{1,9}([.,][0-9]{1,3})?", weight):
+        raise LabelError("The gross weight is a number, for example 250 or 12.5.")
+    hawb = short("hawb", "The HAWB number", 24)
+    if hawb and not re.fullmatch(r"[A-Za-z0-9 ./_-]+", hawb):
+        raise LabelError("The HAWB number can have letters, digits and - / . _ only.")
+    first, last = whole("from", 1, "Print labels from"), whole("to", pieces, "Print labels to")
+    if not 1 <= first <= last <= pieces:
+        raise LabelError("Print labels from and to must be between 1 and %d (the total number of pieces), "
+                         "and the first cannot be after the last." % pieces)
+    serialize, box = parse_flag(form.get("serialize")), parse_flag(form.get("boxserial"))
+    most = AIRLINE_MAX_LABELS if serialize or box else AIRLINE_MAX_TOTAL  # different labels are drawn one by one
+    if limit and last - first + 1 > most:
+        raise LabelError("That is %d labels. At most %d can be printed at a time: print the rest afterwards."
+                         % (last - first + 1, most))
+    return {"code": code, "awb": digits, "name": short("name", "The airline name", AIRLINE_NAME_MAX),
+            "dest": short("dest", "The destination", 12).upper(), "origin": short("origin", "The origin", 12).upper(),
+            "pieces": pieces, "weight": weight, "hawb": hawb,
+            "company": short("company", "The company name", AIRLINE_COMPANY_MAX),
+            "first": first, "last": last, "count": last - first + 1, "serialize": serialize, "box": box}
+
+
+def airline_barcode(v, number):
+    """What the barcode holds: airline code, AWB number and a 5-digit number, which is the number of
+    the box when "Serialization" is on and else the total number of pieces."""
+    return "%s%s%05d" % (v["code"], v["awb"], number if v["serialize"] else v["pieces"])
+
+
+class AirlineArt:
+    """The air cargo label, laid out in millimetres of a 100 x 75 mm design and scaled to the label.
+    What is the same on every label is drawn once; render() adds the barcode and the box number."""
+    BORDER = 1.5
+    RULES = (32.5, 43.5, 54.5, 65.5)  # the lines between the rows, in mm from the top of the design
+    SPLIT = 50.0                      # the line between the two columns of the middle rows
+
+    def __init__(self, v, cw, ch, dpi):
+        self.v, self.cw, self.ch = v, cw, ch
+        design_w, design_h = AIRLINE_DESIGN_MM
+        self.u = min(cw / design_w, ch / design_h)  # dots per millimetre of the design
+        self.ox, self.oy = (cw - design_w * self.u) / 2, (ch - design_h * self.u) / 2
+        self.base = Image.new("L", (cw, ch), 255)
+        self.d = ImageDraw.Draw(self.base)
+        self.draw_frame()
+
+    # -- drawing helpers (millimetres of the design)
+    def x(self, mm):
+        return self.ox + mm * self.u
+
+    def y(self, mm):
+        return self.oy + mm * self.u
+
+    def hline(self, y, x0, x1, thickness=0.35):
+        """A horizontal line from x0 to x1, centred on y (all in mm of the design)."""
+        t = max(1, round(thickness * self.u))
+        top = round(self.y(y) - t / 2)
+        self.d.rectangle([round(self.x(x0)), top, round(self.x(x1)) - 1, top + t - 1], fill=0)
+
+    def vline(self, x, y0, y1, thickness=0.35):
+        t = max(1, round(thickness * self.u))
+        left = round(self.x(x) - t / 2)
+        self.d.rectangle([left, round(self.y(y0)), left + t - 1, round(self.y(y1)) - 1], fill=0)
+
+    def text(self, d, text, size, x, y, align="l", bold=True, width=None, middle=False):
+        """Draws text. `size` is the height of the font in mm, `x` the left, middle or right of the text
+        and `y` the top of its letters (or their middle). Too wide for `width` mm: made smaller."""
+        px = max(6, round(size * self.u))
+        font = label_font(px, bold)
+        while width and px > 6 and d.textlength(text, font=font) > width * self.u:
+            px -= 1
+            font = label_font(px, bold)
+        left, top, right, bottom = d.textbbox((0, 0), text, font=font)
+        at_x = self.x(x) - {"l": left, "c": (left + right) / 2, "r": right}[align]
+        at_y = self.y(y) - top - ((bottom - top) / 2 if middle else 0)
+        d.text((at_x, at_y), text, fill=0, font=font)
+
+    def draw_frame(self):
+        v, d = self.v, self.d
+        b = self.BORDER  # the frame sits the same distance inside every edge of the label
+        d.rectangle([round(self.x(b)), round(self.y(b)), round(self.x(100 - b)) - 1, round(self.y(75 - b)) - 1],
+                    outline=0, width=max(1, round(0.5 * self.u)))
+        for y in self.RULES:
+            self.hline(y, b, 100 - b)
+        self.vline(self.SPLIT, self.RULES[1], self.RULES[3])
+        if v["name"]:
+            self.text(d, v["name"], 7.2, 50, 6.4, "c", True, 92, middle=True)
+        top, bottom = self.RULES[0], self.RULES[1]
+        self.text(d, "Air Waybill No.", 3.0, 3.8, (top + bottom) / 2, "l", False, middle=True)
+        awb = "%s-%s %s" % (v["code"], v["awb"][:4], v["awb"][4:])
+        self.text(d, awb, 7.6, 96.2, (top + bottom) / 2, "r", True, 66, middle=True)
+        for row, (left_caption, left_value, right_caption, right_value) in enumerate((
+                ("Destination", v["dest"], "Total No. of Pkts.", str(v["pieces"])),
+                ("Origin", v["origin"], "Total Weight (KGS)", v["weight"]))):
+            y = self.RULES[1 + row]
+            for x, caption, value in ((3.8, left_caption, left_value), (self.SPLIT + 2.8, right_caption, right_value)):
+                self.text(d, caption, 2.7, x, y + 1.3, "l", False)
+                self.text(d, value, 6.4, x, y + 4.6, "l", True, 43)
+        if v["hawb"]:
+            self.text(d, "HAWB No : " + v["hawb"], 3.1, 3.8, 66.9, "l", False, 92)
+        if v["company"]:
+            self.text(d, v["company"], 3.8, 3.8, 70.0, "l", True, 55 if v["box"] else 92)
+
+    def render(self, number):
+        """The label for box `number`, as a grayscale image of the whole canvas."""
+        v = self.v
+        sheet = self.base.copy()
+        d = ImageDraw.Draw(sheet)
+        data = airline_barcode(v, number)
+        modules = code128c(data)
+        # whole dots per module (sharp bars), as large as fits with the 10 module wide blank space either side that a barcode needs
+        module = max(1, int(96.0 * self.u // (len(modules) + 20)))
+        start = round(self.x(50) - len(modules) * module / 2)
+        top, bottom = round(self.y(11.8)), round(self.y(28.0))
+        i = 0
+        while i < len(modules):
+            if modules[i] == "1":
+                j = i
+                while j < len(modules) and modules[j] == "1":
+                    j += 1
+                d.rectangle([start + i * module, top, start + j * module - 1, bottom], fill=0)
+                i = j
+            else:
+                i += 1
+        self.text(d, data, 3.4, 50, 29.2, "c", False, 90)
+        if v["box"]:
+            self.text(d, "BOX %d / %d" % (number, v["pieces"]), 3.8, 96.2, 70.0, "r", True, 38)
+        return sheet
 
 
 # ---- sending
@@ -1872,8 +2220,9 @@ def upright(s):
     return {**s, "rotate": 0} if s["rotate"] == "auto" else s
 
 
-def label_job_file(path, ext, language, s, w, h, dpi, tmp, copies):
-    """Writes what to send to the printer: returns (file, copies CUPS should make of it, labels in it)."""
+def label_job_file(path, ext, language, s, w, h, dpi, tmp, copies, runs=None):
+    """Writes what to send to the printer: returns (file, copies CUPS should make of it, labels in it).
+    A file that already holds printer commands is sent as it is: a page range does not apply to it."""
     if ext in LABEL_COMMAND_TYPES:
         if ext == "txt" and not looks_like_commands(path):
             raise LabelError("A text file is only printed on a label printer if it holds printer commands (ZPL, TSPL or EPL). "
@@ -1881,7 +2230,7 @@ def label_job_file(path, ext, language, s, w, h, dpi, tmp, copies):
         return path, copies, 1
     if ext in OFFICE_TYPES:
         path, ext, s = to_pdf(path, tmp), "pdf", upright(s)
-    pages = label_pages(path, ext, s, w, h, dpi, tmp)
+    pages = label_pages(path, ext, s, w, h, dpi, tmp, runs)
     out = os.path.join(tmp, "label.prn")
     with open(out, "wb") as f:
         f.write(label_job(language, pages, w, h, s, copies))
@@ -1892,6 +2241,7 @@ def print_labels(form, uploads):
     try:
         name, info, s, language, dpi, w, h = label_target(form)
         copies = max(1, min(99, int(form.get("copies", "1"))))
+        runs = parse_page_ranges(form.get("pages"))
     except LabelError as exc:
         return jsonify(error=str(exc)), 400
     except ValueError:
@@ -1906,7 +2256,7 @@ def print_labels(form, uploads):
             path = os.path.join(tmp, "upload." + ext)
             upload.save(path)
             try:
-                path, n, count = label_job_file(path, ext, language, s, w, h, dpi, tmp, copies)
+                path, n, count = label_job_file(path, ext, language, s, w, h, dpi, tmp, copies, runs)
                 job_id = submit(name, path, secure_filename(original) or "upload", n, "", None, None, raw=True)
             except (LabelError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 results.append({"name": original, "ok": False, "error": str(exc)})
@@ -1919,20 +2269,27 @@ def print_labels(form, uploads):
     return jsonify(results=results)
 
 
-def send_label_data(name, data, title):
+def send_label_chunks(name, chunks, title):
+    """Writes a job to a file piece by piece and hands it to CUPS as raw printer data."""
     with tempfile.TemporaryDirectory(prefix="label-") as tmp:
         path = os.path.join(tmp, "job.prn")
         with open(path, "wb") as f:
-            f.write(data)
+            for chunk in chunks:
+                f.write(chunk)
         job_id = submit(name, path, title, 1, "", None, None, raw=True)
     recent_jobs.appendleft({"id": job_id, "printer": name, "name": title, "copies": 1, "time": time.strftime("%H:%M:%S")})
     return job_id
+
+
+def send_label_data(name, data, title):
+    return send_label_chunks(name, [data], title)
 
 
 @app.route("/api/label/preview", methods=["POST"])
 def api_label_preview():
     try:
         name, info, s, language, dpi, w, h = label_target(request.form)
+        runs = parse_page_ranges(request.form.get("pages"))
         upload = request.files.get("file")
         if upload is None or not upload.filename:
             raise LabelError("Choose a file first.")
@@ -1948,7 +2305,7 @@ def api_label_preview():
                 return jsonify(native=True)
             if ext in OFFICE_TYPES:
                 path, ext, s = to_pdf(path, tmp), "pdf", upright(s)
-            pages = label_pages(path, ext, s, w, h, dpi, tmp)
+            pages = label_pages(path, ext, s, w, h, dpi, tmp, runs)
         buf = io.BytesIO()
         pages[0].crop((0, 0, w, h)).save(buf, "PNG")
         buf.seek(0)
@@ -1989,6 +2346,66 @@ def api_label_calibrate():
         return jsonify(error=str(exc)), 500
     remember_settings(name, s)
     return jsonify(ok=True, job=job_id)
+
+
+@app.route("/api/airline/master")
+def api_airline_master():
+    master = read_master()
+    resp = jsonify(airlines=[{"code": code, "name": name} for code, name in sorted(master["airlines"].items())],
+                   companies=master["companies"])
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/label/airline/preview", methods=["POST"])
+def api_airline_preview():
+    try:
+        name, info, s, language, dpi, w, h = label_target(request.form)
+        v = airline_values(request.form, limit=False)
+        if Image is None:
+            raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
+        art = AirlineArt(v, *canvas_size(s, w, h), dpi)
+        page = placed(lambda cw, ch: art.render(v["first"]), s, w, h, dpi)
+        buf = io.BytesIO()
+        page.crop((0, 0, w, h)).save(buf, "PNG")
+        buf.seek(0)
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    resp = send_file(buf, mimetype="image/png")
+    resp.headers["X-Label-Pages"] = str(v["count"])
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/label/airline", methods=["POST"])
+def api_airline_print():
+    try:
+        name, info, s, language, dpi, w, h = label_target(request.form)
+        try:
+            copies = max(1, min(99, int(request.form.get("copies", "1"))))
+        except ValueError:
+            raise LabelError("Copies must be a number.") from None
+        v = airline_values(request.form)
+        if v["count"] * copies > AIRLINE_MAX_TOTAL:
+            raise LabelError("That is %d labels. At most %d can be printed at a time." % (v["count"] * copies, AIRLINE_MAX_TOTAL))
+        if Image is None:
+            raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
+        art = AirlineArt(v, *canvas_size(s, w, h), dpi)
+        if v["serialize"] or v["box"]:  # every label is different: drawn one at a time as they are written
+            pages = (placed(lambda cw, ch, k=k: art.render(k), s, w, h, dpi) for k in range(v["first"], v["last"] + 1))
+            each = copies
+        else:  # every label is the same: one picture, which the printer prints as often as needed
+            pages = [placed(lambda cw, ch: art.render(v["first"]), s, w, h, dpi)]
+            each = copies * v["count"]
+        chunks = label_chunks(language, pages, w, h, s, each)
+        job_id = send_label_chunks(name, chunks, "Air cargo %s-%s" % (v["code"], v["awb"]))
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error=str(exc)), 500
+    remember_settings(name, s)
+    remember_master(v["code"], v["name"], v["company"])
+    return jsonify(ok=True, job=job_id, labels=v["count"] * copies)
 
 
 # ------------------------------------------------------------------ scanning
@@ -2515,6 +2932,22 @@ __APP_PY__
   .label-hint { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; background: var(--surface-2); color: var(--text-2); }
   .label-hint.is-warn { background: var(--warn-soft); color: var(--warn-text); }
   .label-hint[hidden] { display: none; }
+  .field-shift { width: 150px; }
+  .help { margin: 0; flex-basis: 100%; font-size: 13px; line-height: 1.45; color: var(--muted); }
+
+  /* air cargo label */
+  .mode { margin: 0 0 16px; }
+  .airline .fields { margin-top: 14px; }
+  .airline .fields:first-child { margin-top: 0; }
+  .airline .toggles { margin-top: 16px; }
+  .airline .help { margin-top: 10px; }
+  .field-code { width: 100px; }
+  .field-airline { flex: 1 1 200px; }
+  .field-awb { width: 200px; }
+  .field-port { width: 130px; }
+  .field-num { width: 140px; }
+  .field-hawb { width: 210px; }
+  .field-company { flex: 1 1 240px; }
 
   /* feedback */
   .progress { height: 6px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
@@ -2571,6 +3004,9 @@ __APP_PY__
     .label-panel { grid-template-columns: minmax(0, 1fr); }
     .field-size, .field-custom, .field-media, .field-dark, .field-rotate { width: 100%; }
     .field-dark, .field-rotate { width: calc(50% - 7px); }
+    .field-code, .field-port, .field-num, .field-shift { width: calc(50% - 7px); }
+    .field-awb, .field-hawb { width: 100%; }
+    .mode .segmented { width: 100%; }
     .segmented { display: grid; }
     .actions .btn-primary { flex: 1; }
   }
@@ -2618,6 +3054,12 @@ __APP_PY__
         <h2 id="print-title">Print</h2>
         <span class="card-meta" id="print-target"></span>
       </div>
+      <div class="mode" id="mode" hidden>
+        <div class="segmented" role="radiogroup" aria-label="What to print">
+          <label class="is-checked"><input type="radio" name="lmode" value="file" checked>A file</label>
+          <label><input type="radio" name="lmode" value="airline">Air cargo label</label>
+        </div>
+      </div>
       <div class="dropzone" id="drop" tabindex="0" role="button" aria-describedby="types">
         <span class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg></span>
         <div><strong>Choose files</strong> or drag them here</div>
@@ -2625,6 +3067,48 @@ __APP_PY__
       </div>
       <input id="picker" type="file" multiple hidden>
       <ul class="file-list" id="files"></ul>
+
+      <div class="airline" id="airline" hidden>
+        <div class="fields">
+          <label class="field field-code"><span class="field-label">Airline code</span>
+            <input id="al-code" inputmode="numeric" maxlength="3" placeholder="141" autocomplete="off"></label>
+          <label class="field field-airline"><span class="field-label">Airline name</span>
+            <input id="al-name" list="al-names" maxlength="40" placeholder="FLY DUBAI" autocomplete="off"></label>
+          <label class="field field-awb"><span class="field-label">AWB number (8 digits)</span>
+            <input id="al-awb" inputmode="numeric" maxlength="14" placeholder="1234 5675" autocomplete="off"></label>
+        </div>
+        <div class="fields">
+          <label class="field field-port"><span class="field-label">Destination</span>
+            <input id="al-dest" maxlength="12" placeholder="DXB" autocomplete="off" autocapitalize="characters"></label>
+          <label class="field field-port"><span class="field-label">Origin</span>
+            <input id="al-origin" maxlength="12" placeholder="BOM" autocomplete="off" autocapitalize="characters"></label>
+          <label class="field field-num"><span class="field-label">Total no. of pkts</span>
+            <input id="al-pieces" type="number" min="1" max="99999" inputmode="numeric" placeholder="10"></label>
+          <label class="field field-num"><span class="field-label">Gross weight (KGS)</span>
+            <input id="al-weight" inputmode="decimal" maxlength="13" placeholder="250" autocomplete="off"></label>
+        </div>
+        <div class="fields">
+          <label class="field field-hawb"><span class="field-label">HAWB number</span>
+            <input id="al-hawb" maxlength="24" autocomplete="off"></label>
+          <label class="field field-company"><span class="field-label">Company name</span>
+            <input id="al-company" list="al-companies" maxlength="40" autocomplete="off"></label>
+        </div>
+        <div class="fields">
+          <label class="field field-num"><span class="field-label">Print labels from</span>
+            <input id="al-from" type="number" min="1" max="99999" inputmode="numeric" placeholder="1"></label>
+          <label class="field field-num"><span class="field-label">to</span>
+            <input id="al-to" type="number" min="1" max="99999" inputmode="numeric" placeholder="all"></label>
+        </div>
+        <div class="toggles">
+          <label class="toggle"><input type="checkbox" id="al-serial"><span>Serialization</span></label>
+          <label class="toggle"><input type="checkbox" id="al-box"><span>Box serial</span></label>
+        </div>
+        <p class="help">Serialization: the barcode on each label ends with that label's own box number (…00001, …00002)
+          instead of the total number of pieces. Box serial: also prints “BOX 3 / 10” on each label. With neither,
+          all labels are the same. The airline names and companies you print are remembered.</p>
+        <datalist id="al-names"></datalist>
+        <datalist id="al-companies"></datalist>
+      </div>
 
       <div class="fields">
         <label class="field field-copies"><span class="field-label">Copies</span>
@@ -2679,10 +3163,21 @@ __APP_PY__
                 <option value="270">90° counter-clockwise</option>
               </select></label>
           </div>
-          <div class="toggles">
+          <div class="toggles" id="lb-toggles">
             <label class="toggle"><input type="checkbox" id="lb-trim"><span>Cut off blank margins</span></label>
             <label class="toggle"><input type="checkbox" id="lb-dither"><span>Photo mode (shades as dots)</span></label>
           </div>
+          <details class="advanced" id="lb-position">
+            <summary>Adjust position</summary>
+            <div class="fields">
+              <label class="field field-shift"><span class="field-label">Move right (mm)</span>
+                <input id="lb-shx" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0"></label>
+              <label class="field field-shift"><span class="field-label">Move down (mm)</span>
+                <input id="lb-shy" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0"></label>
+              <p class="help">Is an edge of the label cut off, or is everything a little too far to one side? Move it the other way,
+                in small steps: 0.5 mm, then check with “Print test label”. A minus sign moves it left or up.</p>
+            </div>
+          </details>
           <details class="advanced">
             <summary>Advanced</summary>
             <div class="fields">
@@ -2699,6 +3194,8 @@ __APP_PY__
       <div class="actions">
         <button class="btn btn-primary" id="print" disabled>
           <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span id="print-label">Print</span></button>
+        <button class="btn btn-secondary" id="al-new" type="button" hidden
+                title="Clears the form for the next shipment">New</button>
         <button class="btn btn-secondary" id="print-test" type="button" hidden
                 title="Prints a label with its edges, a TOP marker and the size, to check the printer">Print test label</button>
         <button class="btn btn-secondary" id="calibrate" type="button" hidden
@@ -2775,8 +3272,11 @@ let maxMb = 100;
 let fileTypes = {paper: [], label: [], office: false};
 let labelFor = null, previewTimer = 0, previewSeq = 0, previewFile = null, previewUrl = "";
 let scheme = store.get("scheme") === "http" ? "http" : "ipp";
+let labelMode = store.get("labelmode") === "airline" ? "airline" : "file";  // what a label printer is asked to print
+let airlineMaster = {airlines: [], companies: []}, masterLoaded = false;
 
 const current = () => printers.find(p => p.name === selected) || null;
+const airlineOn = () => { const p = current(); return !!(p && p.label) && labelMode === "airline"; };
 
 function setNotice(el, text, kind) {
   el.textContent = text || "";
@@ -2834,7 +3334,13 @@ function showSelection() {
   const lbl = !!(p && p.label);
   $("print-target").innerHTML = p ? `to <strong>${esc(p.info)}</strong>` : "";
   // only the options the selected printer's driver offers; label printers have their own
-  $("pages-field").hidden = lbl;
+  const air = lbl && labelMode === "airline";
+  $("mode").hidden = !lbl;
+  $("drop").hidden = $("files").hidden = air;
+  $("airline").hidden = !air;
+  $("al-new").hidden = !air;
+  $("lb-toggles").hidden = air;  // cutting margins and photo mode are for files
+  $("pages-field").hidden = air;
   $("color-field").hidden = lbl || !(p && p.color);
   $("sides-field").hidden = lbl || !(p && p.duplex);
   if (lbl || !(p && p.color)) setColor("color");
@@ -2842,9 +3348,10 @@ function showSelection() {
   $("label-panel").hidden = !lbl;
   $("print-test").hidden = !lbl;
   $("calibrate").hidden = !(lbl && p.label.calibrate);
-  if (lbl) showLabel(p); else labelFor = null;
+  if (lbl) { showLabel(p); showMode(); } else labelFor = null;
   updateTypes();
   renderFiles();
+  if (air) loadMaster();
 }
 
 function updateTypes() {
@@ -2876,10 +3383,11 @@ function renderFiles() {
     `<li class="file">${icon("file")}<span class="file-name">${esc(f.name)}</span>` +
     `<span class="file-size">${fmtSize(f.size)}</span>` +
     `<button class="icon-btn" data-i="${i}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></li>`).join("");
-  $("print").disabled = uploading || !chosen.length || !current();
-  $("print-test").disabled = $("calibrate").disabled = uploading;
-  $("print-label").textContent = uploading ? "Sending…" : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
-  if (labelFor && (chosen[0] || null) !== previewFile) schedulePreview();  // the preview follows the first file
+  const air = airlineOn();
+  $("print").disabled = uploading || !current() || (air ? !airlineReady() : !chosen.length);
+  $("print-test").disabled = $("calibrate").disabled = $("al-new").disabled = uploading;
+  $("print-label").textContent = uploading ? "Sending…" : air ? "Print labels" : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
+  if (labelFor && !air && (chosen[0] || null) !== previewFile) schedulePreview();  // the preview follows the first file
 }
 
 function addFiles(list) { chosen.push(...list); setNotice($("msg"), ""); renderFiles(); }
@@ -2897,15 +3405,16 @@ $("drop").addEventListener("drop", e => addFiles([...e.dataTransfer.files]));
 
 $("print").onclick = () => {
   const p = current();
+  if (airlineOn()) { printAirline(); return; }
   if (!p || !chosen.length) return;
   const form = new FormData();
   chosen.forEach(f => form.append("files", f));
   form.append("printer", p.name);
   form.append("copies", $("copies").value || "1");
+  form.append("pages", $("pages").value);  // for a label printer too: the pages of the file to print
   if (p.label) {
     addLabelFields(form);
   } else {
-    form.append("pages", $("pages").value);
     if (p.duplex) form.append("sides", $("sides").value);
     if (p.color) form.append("color", colorChoice());
   }
@@ -2965,6 +3474,9 @@ function loadLabelControls(l) {  // show what is remembered for this printer
   fillSelect($("lb-dark"), DARKNESS.some(([v]) => v === dark) ? DARKNESS : [...DARKNESS, [dark, "Level " + dark]], dark);
   $("lb-dark").value = dark;
   $("lb-rotate").value = String(s.rotate);
+  $("lb-shx").value = +s.shift_x_mm || "";
+  $("lb-shy").value = +s.shift_y_mm || "";
+  $("lb-position").open = !!(+s.shift_x_mm || +s.shift_y_mm);  // a moved label is not something to hide
   $("lb-trim").checked = !!s.trim;
   $("lb-dither").checked = !!s.dither;
   fillSelect($("lb-lang"), [["", l.detected_name ? "Detected: " + l.detected_name : "Not detected"],
@@ -2980,7 +3492,8 @@ function labelFields() {
   const [w, h] = size === "custom" ? [$("lb-w").value, $("lb-h").value] : size.split("x");
   return {width_mm: w, height_mm: h, media: $("lb-media").value, gap_mm: $("lb-gap").value, darkness: $("lb-dark").value,
           rotate: $("lb-rotate").value, trim: $("lb-trim").checked ? "1" : "0", dither: $("lb-dither").checked ? "1" : "0",
-          language: $("lb-lang").value, dpi: $("lb-dpi").value};
+          language: $("lb-lang").value, dpi: $("lb-dpi").value,
+          shift_x_mm: $("lb-shx").value || "0", shift_y_mm: $("lb-shy").value || "0"};
 }
 const addLabelFields = form => Object.entries(labelFields()).forEach(([k, v]) => form.append(k, v));
 const mmText = n => String(Math.round(n * 100) / 100);
@@ -3008,6 +3521,7 @@ function syncLabel(p) {  // what depends on the current choices: the custom size
   if (!l.ready) hint = "Printing PDFs and images on a label printer needs the python3-pil and ghostscript packages. Run the installer again.";
   else if (!["tspl", "zpl", "epl"].includes(language)) hint = "This printer's command language is not known, so only files that already hold printer commands (.zpl, .tspl, .epl, .prn) can be sent. If it understands TSPL, ZPL or EPL, choose it under Advanced.";
   else if (l.head_mm && w > l.head_mm + 0.5) hint = `This printer prints up to ${mmText(l.head_mm)} mm wide, so the edge of a ${mmText(w)} mm label would be cut off.`;
+  else if (airlineOn() && h > w * 1.05) hint = "The air cargo label is made for a wide label such as 100 × 75 mm. On a tall label it prints small.";
   $("label-hint").textContent = hint;
   $("label-hint").hidden = !hint;
   $("label-hint").classList.toggle("is-warn", !!hint);
@@ -3047,18 +3561,32 @@ function showSheet(url, text, caption) {
 async function refreshPreview() {
   const p = current();
   if (!(p && p.label)) return;
-  const file = chosen[0] || null;
+  const air = airlineOn();
+  const file = air ? null : chosen[0] || null;
   previewFile = file;
   const seq = ++previewSeq;
-  if (!file) { showSheet("", "Choose a file to see here how it will print"); syncLabel(p); return; }
   const form = new FormData();
   form.append("printer", p.name);
-  form.append("file", file);
   addLabelFields(form);
+  let url;
+  if (air) {
+    if (!airlineReady()) {
+      showSheet("", "Fill in the airline code, the AWB number and the total number of pieces to see the label here");
+      syncLabel(p);
+      return;
+    }
+    addAirlineFields(form);
+    url = "/api/label/airline/preview";
+  } else {
+    if (!file) { showSheet("", "Choose a file to see here how it will print"); syncLabel(p); return; }
+    form.append("file", file);
+    form.append("pages", $("pages").value);
+    url = "/api/label/preview";
+  }
   $("label-sheet").classList.add("is-busy");
   let r, blob = null, data = {};
   try {
-    r = await fetch("/api/label/preview", {method: "POST", body: form});
+    r = await fetch(url, {method: "POST", body: form});
     if ((r.headers.get("Content-Type") || "").startsWith("image/")) blob = await r.blob();
     else data = await r.json().catch(() => ({}));
   } catch (_) {
@@ -3075,6 +3603,144 @@ async function refreshPreview() {
     showSheet("", data.error || "No preview available.", "");
   }
 }
+
+$("pages").addEventListener("input", () => {  // the pages decide which label the preview shows, and how many there are
+  if (labelFor && !airlineOn()) { previewFile = undefined; schedulePreview(); }
+});
+
+// ---------------------------------------------------------------- air cargo labels
+const AIRLINE_IDS = {code: "al-code", name: "al-name", awb: "al-awb", dest: "al-dest", origin: "al-origin", pieces: "al-pieces",
+  weight: "al-weight", hawb: "al-hawb", company: "al-company", from: "al-from", to: "al-to"};
+const AIRLINE_SAVED = ["code", "name", "awb", "dest", "origin", "pieces", "weight", "hawb", "company"];  // not from and to: they belong to one shipment
+
+function airlineFields() {
+  const f = {};
+  for (const [key, id] of Object.entries(AIRLINE_IDS)) f[key] = $(id).value.trim();
+  f.serialize = $("al-serial").checked ? "1" : "0";
+  f.boxserial = $("al-box").checked ? "1" : "0";
+  return f;
+}
+const addAirlineFields = form => Object.entries(airlineFields()).forEach(([k, v]) => form.append(k, v));
+
+function airlineReady() {  // enough to draw a label; the server checks the rest
+  const f = airlineFields(), digits = f.awb.replace(/\D/g, "");
+  const awbOk = (digits.length === 8 && /^\d{3}$/.test(f.code)) || digits.length === 11;
+  return awbOk && Number.isInteger(+f.pieces) && +f.pieces >= 1;
+}
+
+function saveAirline() {
+  const f = airlineFields(), keep = {serialize: f.serialize, boxserial: f.boxserial};
+  AIRLINE_SAVED.forEach(k => { keep[k] = f[k]; });
+  store.set("airline", JSON.stringify(keep));
+}
+
+function restoreAirline() {
+  let saved = {};
+  try { saved = JSON.parse(store.get("airline") || "{}") || {}; } catch (_) {}
+  AIRLINE_SAVED.forEach(k => { if (typeof saved[k] === "string") $(AIRLINE_IDS[k]).value = saved[k]; });
+  $("al-serial").checked = saved.serialize === "1";
+  $("al-box").checked = saved.boxserial === "1";
+}
+
+async function loadMaster(force) {  // the airlines and companies printed before, offered as suggestions
+  if (masterLoaded && !force) return;
+  masterLoaded = true;
+  try {
+    airlineMaster = await (await fetch("/api/airline/master")).json();
+  } catch (_) { masterLoaded = false; return; }
+  $("al-names").innerHTML = airlineMaster.airlines.map(a => `<option value="${esc(a.name)}">${esc(a.code)}</option>`).join("");
+  $("al-companies").innerHTML = airlineMaster.companies.map(c => `<option value="${esc(c)}"></option>`).join("");
+  fillAirlineName();
+}
+
+function fillAirlineName() {  // the code of a known airline fills in its name, unless the name was typed
+  const name = $("al-name");
+  const hit = airlineMaster.airlines.find(a => a.code === $("al-code").value.trim());
+  if (hit && (!name.value || name.dataset.auto === "1")) { name.value = hit.name; name.dataset.auto = "1"; }
+}
+
+function onAirlineInput(e) {
+  const id = e.target.id;
+  if (id === "al-code") {
+    fillAirlineName();
+  } else if (id === "al-name") {
+    $("al-name").dataset.auto = "";
+    const hit = airlineMaster.airlines.find(a => a.name.toLowerCase() === e.target.value.trim().toLowerCase());
+    if (hit && !$("al-code").value) $("al-code").value = hit.code;
+  } else if (id === "al-awb") {
+    const digits = e.target.value.replace(/\D/g, "");
+    if (digits.length === 11) {  // the whole number was typed or pasted: 141-1234 5675
+      $("al-code").value = digits.slice(0, 3);
+      e.target.value = digits.slice(3);
+      fillAirlineName();
+    }
+  }
+  saveAirline();
+  renderFiles();
+  previewFile = undefined;
+  schedulePreview();
+}
+$("airline").addEventListener("input", onAirlineInput);
+$("airline").addEventListener("change", e => {
+  if (e.target.id === "al-awb") {  // 1234 5675 reads easier than 12345675
+    const digits = e.target.value.replace(/\D/g, "");
+    if (digits.length === 8) e.target.value = digits.slice(0, 4) + " " + digits.slice(4);
+  }
+  onAirlineInput(e);
+});
+restoreAirline();
+
+$("al-new").onclick = () => {
+  Object.values(AIRLINE_IDS).forEach(id => { $(id).value = ""; });
+  $("al-name").dataset.auto = "";
+  $("al-serial").checked = $("al-box").checked = false;
+  saveAirline();
+  setNotice($("msg"), "");
+  renderFiles();
+  previewFile = undefined;
+  schedulePreview();
+  $("al-code").focus();
+};
+
+async function printAirline() {
+  const p = current();
+  if (!(p && p.label) || !airlineReady() || uploading) return;
+  const form = new FormData();
+  form.append("printer", p.name);
+  form.append("copies", $("copies").value || "1");
+  addLabelFields(form);
+  addAirlineFields(form);
+  uploading = true;
+  setNotice($("msg"), "");
+  renderFiles();
+  let data;
+  try { data = await (await fetch("/api/label/airline", {method: "POST", body: form})).json(); }
+  catch (_) { data = {error: "Could not reach the print server."}; }
+  uploading = false;
+  if (data.ok) {
+    setNotice($("msg"), `Sent ${data.labels === 1 ? "1 label" : data.labels + " labels"} to ${p.info}.`, "ok");
+    loadMaster(true);
+  } else {
+    setNotice($("msg"), data.error || "That did not work.", "bad");
+  }
+  renderFiles();
+  refresh();
+}
+
+function showMode() {
+  document.querySelectorAll("input[name=lmode]").forEach(input => {
+    input.checked = input.value === labelMode;
+    input.parentElement.classList.toggle("is-checked", input.checked);
+  });
+}
+document.querySelectorAll("input[name=lmode]").forEach(input => input.addEventListener("change", () => {
+  labelMode = input.value === "airline" ? "airline" : "file";
+  store.set("labelmode", labelMode);
+  setNotice($("msg"), "");
+  previewFile = undefined;
+  showSelection();
+  schedulePreview();
+}));
 
 async function labelAction(url, busy, done) {
   const p = current();
