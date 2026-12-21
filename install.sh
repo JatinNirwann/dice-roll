@@ -25,7 +25,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-21.1
+VERSION=2026-12-21.2
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -1795,7 +1795,8 @@ def test_page(printer, s, w, h, dpi, language):
     sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
     d = ImageDraw.Draw(sheet)
     line = max(2, round(0.3 * px))
-    d.rectangle([0, 0, w - 1, h - 1], outline=0, width=line)  # the label's edges
+    inset = round(1.5 * px)  # the border sits a little inside the edge, so a label that is a millimetre off still shows all four sides
+    d.rectangle([inset, inset, w - 1 - inset, h - 1 - inset], outline=0, width=line)
     for i in range(1, int(max(w, h) / px / 10) + 1):          # rulers: a tick every 10 mm, longer every 50 mm
         tick = round((6 if i % 5 == 0 else 3) * px)
         pos = round(i * 10 * px)
@@ -1805,19 +1806,21 @@ def test_page(printer, s, w, h, dpi, language):
             d.line([0, pos, tick, pos], fill=0, width=line)
     cx = w // 2
     arrow = round(3.5 * px)
-    top = round(2.5 * px)
+    top = round(3.5 * px)
     d.polygon([(cx, top), (cx - arrow, top + round(arrow * 1.4)), (cx + arrow, top + round(arrow * 1.4))], fill=0)
     spec = "%s x %s mm - %d dpi - %s" % (mm_text(s["width_mm"]), mm_text(s["height_mm"]), dpi, LANGUAGES.get(language, "?"))
     if h_mm >= 70:
         lines = [("TOP", 6), ("Label test", 7), (printer, 4.5), (spec, 3.6),
-                 ("The border must show on all four sides.", 3.2), ("Upside down? Set Rotate to 180.", 3.2)]
+                 ("The border should show on all four sides.", 3.2),
+                 ("Over two labels, or cut off? Set the label size.", 3.2),
+                 ("Upside down? Set Rotate to 180.", 3.2)]
     elif h_mm >= 35:
         lines = [("TOP", 5), ("Label test", 5), (spec, 3)]
     else:
         lines = [("TOP", 4), (spec, 3)]
     boxes = h_mm >= 70
     box = round(10 * px)
-    floor = h - (box + round(5 * px) if boxes else round(3 * px))
+    floor = h - (box + round(6 * px) if boxes else round(4 * px))
     y = top + arrow * 1.4 + 1.5 * px
     height = sum(size * px * 1.45 for _, size in lines)
     factor = min(1.0, (floor - y) / height) if height else 1.0
@@ -1830,8 +1833,8 @@ def test_page(printer, s, w, h, dpi, language):
         d.text((cx - d.textlength(text, font=font) / 2, y), text, fill=0, font=font)
         y += size * px * 1.45 * factor
     if boxes:  # a solid square and a fine checkerboard: they show how dark and sharp the printing is
-        base = h - round(3 * px) - box
-        left = round(3 * px)
+        base = h - round(4 * px) - box
+        left = round(4 * px)
         d.rectangle([left, base, left + box, base + box], fill=0)
         cell = max(1, round(0.5 * px))
         left += box + round(3 * px)
@@ -1840,7 +1843,7 @@ def test_page(printer, s, w, h, dpi, language):
                 if (r + c) % 2 == 0:
                     d.rectangle([left + c * cell, base + r * cell, left + (c + 1) * cell - 1, base + (r + 1) * cell - 1], fill=0)
         font = label_font(max(8, round(4 * px)))
-        d.text((w - round(3 * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
+        d.text((w - round(4 * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
     return sheet.point(lambda v: 255 if v >= 128 else 0, "1")
 
 
@@ -2653,7 +2656,7 @@ __APP_PY__
         </div>
         <div class="label-options">
           <div class="fields">
-            <label class="field field-size"><span class="field-label">Label size</span><select id="lb-size"></select></label>
+            <label class="field field-size"><span class="field-label">Size of one label</span><select id="lb-size"></select></label>
             <div class="field field-custom" id="lb-custom" hidden>
               <span class="field-label" id="lb-custom-label">Width × height (mm)</span>
               <span class="pair" role="group" aria-labelledby="lb-custom-label">
@@ -2944,7 +2947,7 @@ $("print").onclick = () => {
 
 // ---------------------------------------------------------------- label printers
 const LABEL_SIZES = [["100x150", "100 × 150 mm"], ["101.6x152.4", "4 × 6 inch"], ["100x100", "100 × 100 mm"],
-  ["100x50", "100 × 50 mm"], ["75x50", "75 × 50 mm"], ["60x40", "60 × 40 mm"], ["50x30", "50 × 30 mm"],
+  ["100x75", "100 × 75 mm"], ["101.6x76.2", "4 × 3 inch"], ["100x50", "100 × 50 mm"], ["75x50", "75 × 50 mm"], ["60x40", "60 × 40 mm"], ["50x30", "50 × 30 mm"],
   ["50x25", "50 × 25 mm"], ["40x30", "40 × 30 mm"], ["custom", "Other size…"]];
 const DARKNESS = [["", "Printer's setting"], ["3", "Lightest"], ["6", "Light"], ["8", "Normal"], ["10", "Dark"],
   ["13", "Darker"], ["15", "Darkest"]];
@@ -3087,7 +3090,8 @@ async function labelAction(url, busy, done) {
   refresh();
 }
 $("print-test").onclick = () => labelAction("/api/label/test", "Sending a test label…",
-  "Test label sent to {printer}. If it comes out upside down, set Rotate to 180°.");
+  "Test label sent to {printer}. \"TOP\" should be at the top, and the border should show on all four sides of one label. " +
+  "Upside down? Set Rotate to 180°. Over two labels, or cut off? Set the label size to the size of one label.");
 $("calibrate").onclick = () => labelAction("/api/label/calibrate", "Starting calibration…",
   "Calibrating {printer}: it feeds a few labels to measure them. Wait until it stops, then print.");
 

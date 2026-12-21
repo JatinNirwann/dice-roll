@@ -96,7 +96,7 @@ choose a file. Instead of Pages / Color / Sides you get a preview of the label a
 
 | Setting | What it does |
 | --- | --- |
-| **Label size** | Set it to the size of the labels on the roll. Default 100 × 150 mm (4 × 6 inch, the usual shipping label); also 100 × 100, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25, 40 × 30 mm, or *Other size…* for any width × height. |
+| **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (4 × 6 inch, the usual shipping label); also 100 × 75 mm (4 × 3 inch), 100 × 100, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, or *Other size…* for any width × height. |
 | **Label stock** | *Gaps between labels* (the usual kind), *Black mark on back*, or a *Continuous roll*. |
 | **Darkness** | The printer's own setting, or lighter / darker. |
 | **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. |
@@ -111,8 +111,10 @@ example a label exported from your shipping software, are sent to the printer ex
 and are not previewed. A `.txt` file is only treated that way if it looks like printer commands.
 
 **The first time**, press **Print test label**. It prints a label with a border, rulers, an arrow
-marked TOP and the size, so you can see at once whether size, position and direction are right. If it
-comes out upside down, set *Rotate* to 180°. After loading a new roll, or changing the label size,
+marked TOP and the size, so you can see at once whether size, position and direction are right: the
+border should show on all four sides of *one* label, and TOP should be at the top. If it comes out
+upside down, set *Rotate* to 180°. If it runs over two labels or its border is cut off, the size is
+wrong (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
 press **Calibrate**: the printer feeds a few labels to measure them (TSPL and ZPL printers; there is
 nothing to calibrate on a continuous roll).
 
@@ -309,6 +311,17 @@ expects (a *thermal-transfer* printer such as the TE244 needs a ribbon, correctl
 labels, and none for heat-sensitive direct-thermal labels); that *Darkness* is not on its lightest;
 that the label size on the page is the size of the labels on the roll; and that you pressed **Calibrate**
 after loading the roll. **Print test label** shows quickly what the printer does with the size you chose.
+
+**The test label runs over two labels, or a side of its border is missing.** *Size of one label* is
+bigger than the labels on the roll (the default is 4 × 6 inch). Measure one label, set that size (*Other
+size…* if it is not in the list) and press **Calibrate**, then print the test label again. The rulers on
+the test label have a tick every 10 mm: hold a ruler against them. If they are not 10 mm apart, the
+*Resolution* under *Advanced* is wrong.
+
+**A thin light line runs along the print**, for example through the black square of the test label. That
+is the printer, not the software: a wrinkle in the ribbon, or dirt on the print head. Thread the ribbon
+again so that it lies flat, and clean the print head with a cotton swab and isopropyl alcohol while the
+printer is off and cool.
 
 **A label comes out upside down, shifted, or cut off at an edge.** Upside down: set *Rotate* to 180°. Shifted
 or cut off at the top or bottom: the *Label size* or *Label stock* does not match the roll, or the printer has
