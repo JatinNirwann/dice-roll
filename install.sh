@@ -3,10 +3,11 @@
 # USB Wi-Fi Print Server - single-file installer for Raspberry Pi OS / Debian / Ubuntu.
 #
 #   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--label-printer tspl|zpl|epl] [--yes]
+#   sudo bash install.sh --diagnose        (changes nothing: shows what this machine sees of its printers)
 #
 # or straight from GitHub (it asks before changing anything):
 #
-#   curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/refs/heads/claude/determined-johnson-8li62j/install.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh | sudo bash
 #
 # This one file is everything, including the web app (see write_app at the bottom).
 # Copy it to the Raspberry Pi, run it, and it:
@@ -25,7 +26,7 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-21.3
+VERSION=2026-12-21.4
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
@@ -37,6 +38,8 @@ OFFICE=0
 RESET_PRINTER=0
 LABEL_LANGUAGE=""  # --label-printer: the language of a label printer this script cannot recognise by itself
 ASSUME_YES=0
+DIAGNOSE=0
+USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}  # where the kernel lists the USB devices (a variable so tests can fake it)
 
 # Canon's own Linux driver (UFR II / UFRII LT), for Canon lasers no open-source driver supports,
 # such as the i-SENSYS / imageCLASS MF3010. Downloaded from Canon only when such a printer is
@@ -64,6 +67,8 @@ Usage: sudo bash install.sh [options]
                     or epl (old Zebra / Eltron). TSC, Zebra and printers that report their
                     language are recognised without this.
   -y, --yes         do not ask for confirmation before installing
+  --diagnose        change nothing: show what this machine sees of its USB printers and
+                    scanners (for when one is not found); the text has no passwords
   -h, --help        show this help
 
 From GitHub, options go after "bash -s --":  curl -fsSL <url> | sudo bash -s -- --yes
@@ -398,6 +403,72 @@ ippusb_uris() {
       printf 'ipp://127.0.0.1:%s/ipp/print\n' "$port"
     fi
   done
+}
+
+# ---------------------------------------------- what the kernel sees (apart from CUPS)
+# CUPS lists a USB printer only when it answers; the kernel lists every USB device that is plugged in
+# and switched on. Comparing the two tells a printer CUPS has not found yet (still starting, a poor
+# cable) from one that is not there at all, and tells HP printers, which scan with HP's own driver.
+
+sysfs_text() {  # the text in a sysfs file on one line; nothing if there is no such file
+  [[ -r $1 ]] || return 0
+  tr -d '\000-\037' <"$1" 2>/dev/null || true
+}
+
+# One line per USB device: "bus-path US vendor:product US maker US model US interfaces", where the
+# interfaces are class, subclass and protocol as 6 digits (070102 is a printer; 070104 one with IPP).
+usb_sysfs_list() {
+  local iface name dev
+  local -A ifaces=()
+  for iface in "$USB_SYSFS"/*:*; do
+    [[ -r $iface/bInterfaceClass ]] || continue
+    name=${iface##*/}; dev=${name%%:*}
+    ifaces[$dev]+="${ifaces[$dev]:+ }$(sysfs_text "$iface/bInterfaceClass")$(sysfs_text "$iface/bInterfaceSubClass")$(sysfs_text "$iface/bInterfaceProtocol")"
+  done
+  for dev in "${!ifaces[@]}"; do
+    [[ -r $USB_SYSFS/$dev/idVendor ]] || continue
+    printf '%s\037%s:%s\037%s\037%s\037%s\n' "$dev" \
+      "$(sysfs_text "$USB_SYSFS/$dev/idVendor")" "$(sysfs_text "$USB_SYSFS/$dev/idProduct")" \
+      "$(sysfs_text "$USB_SYSFS/$dev/manufacturer")" "$(sysfs_text "$USB_SYSFS/$dev/product")" "${ifaces[$dev]}"
+  done | LC_ALL=C sort
+}
+
+usb_printers_seen() {  # the devices of usb_sysfs_list that have a printer interface (class 07)
+  usb_sysfs_list | awk -F '\037' '$5 ~ /(^| )07[0-9a-f][0-9a-f][0-9a-f][0-9a-f]( |$)/'
+}
+
+hp_printer_connected() {  # is a USB printer of HP's (USB vendor 03f0) plugged in and switched on?
+  usb_printers_seen | awk -F '\037' '$2 ~ /^03f0:/ { found = 1 } END { exit !found }'
+}
+
+package_installed() {
+  dpkg-query -W -f='${Status}\n' "$1" 2>/dev/null | grep -q "install ok installed"
+}
+
+# HP's scanner driver is two packages: libsane-hpaio, and hplip-data, which holds the table of HP models
+# (models.dat) that the driver looks every printer up in. Without the table it does not know the printer
+# is a scanner at all, and the scan finds nothing; libsane-hpaio does not depend on it.
+hpaio_installed() { package_installed libsane-hpaio && package_installed hplip-data; }
+
+# Warns about a USB printer that is plugged in but that CUPS did not list. <listed> is what CUPS listed,
+# as text (its device lines and the models of the driverless printers).
+report_unlisted_printers() {  # report_unlisted_printers <listed-text> <number listed>
+  local hay path ids maker model ifs key seen reported=0
+  seen=$(usb_printers_seen | grep -c . || true)
+  (( seen > $2 )) || return 0
+  hay=$(norm_model "$1")
+  while IFS=$'\x1f' read -r path ids maker model ifs; do
+    [[ -n $path ]] || continue
+    key=$(norm_model "$model")
+    [[ -n $key && $hay == *"$key"* ]] && continue
+    warn "A USB printer is plugged in, but CUPS cannot see it: ${maker:+$maker }${model:-(no name)} (USB id $ids)."
+    reported=1
+  done < <(usb_printers_seen)
+  (( reported )) || return 0
+  info "  A printer that was switched on a moment ago may need a minute (HP printers often do): wait until its"
+  info "  lights stop blinking, then run this again. If it still is not found, switch it off, wait 10 seconds and"
+  info "  switch it on again, and plug it straight into the Pi with a short cable (not into a hub), or try another port."
+  info "  To see what this machine sees:  sudo bash install.sh --diagnose"
 }
 
 # Find the driver (PPD) for a printer by matching its manufacturer/model against the
@@ -848,10 +919,23 @@ setup_printers() {
   }
 
   info "Looking for USB printers (make sure they are plugged in and switched on)..."
-  local uris devices
-  for _ in $(seq 1 15); do
+  local uris devices seen listed start=$SECONDS limit told=0 handled=0
+  while :; do
     uris=$(ippusb_uris); devices=$(usb_devices)
-    [[ -n $uris || -n $devices ]] && break
+    seen=$(usb_printers_seen | grep -c . || true)  # what the kernel sees
+    listed=$(( $(grep -c . <<<"$uris" || true) + $(grep -c . <<<"$devices" || true) ))
+    # Done when CUPS lists as many printers as the kernel sees (or any, where the kernel's list is not
+    # there). A printer that was switched on a moment ago answers CUPS only after its own start-up (an
+    # HP can take half a minute), so while the kernel sees one that CUPS does not list, wait up to a minute.
+    (( listed > 0 && listed >= seen )) && break
+    if (( seen > 0 )); then limit=60                      # a printer is there, CUPS cannot list it (yet)
+    elif [[ -n $(usb_sysfs_list) ]]; then limit=8         # the kernel lists USB devices, but no printer
+    else limit=25; fi                                     # no list from the kernel: wait for CUPS alone
+    (( SECONDS - start >= limit )) && break
+    if (( seen > listed && ! told )); then
+      info "A USB printer is plugged in but does not answer yet; waiting up to a minute (printers need a while after switching on)..."
+      told=1
+    fi
     sleep 1
   done
 
@@ -864,7 +948,7 @@ setup_printers() {
   # their models are remembered so that second listing is skipped below.
   while IFS= read -r uri; do
     [[ -n $uri ]] || continue
-    connected=1
+    connected=1; handled=$((handled + 1))
     mm=$(ippusb_model "$uri")
     key=$(norm_model "$mm")
     [[ -n $key ]] && driverless[$key]=1  # (an empty key is an error for bash)
@@ -884,7 +968,7 @@ setup_printers() {
     [[ -n $uri ]] || continue
     key=$(norm_model "$mm")
     [[ -n $key && -n ${driverless[$key]:-} ]] && continue
-    connected=1
+    connected=1; handled=$((handled + 1))
     if [[ -n ${queue_of[$uri]:-} ]]; then
       already_set_up "${queue_of[$uri]}" "$mm"
       refresh_label_entry "${queue_of[$uri]}" "$did" "$mm"
@@ -892,6 +976,10 @@ setup_printers() {
       setup_usb_printer "$uri" "$did" "$mm" || true
     fi
   done <<<"$devices"
+
+  local listed_text=$devices k
+  for k in "${!driverless[@]}"; do listed_text+=" $k"; done
+  report_unlisted_printers "$listed_text" "$handled"
 
   local -a existing=()
   while IFS= read -r name; do existing+=("$name"); done < <({ LC_ALL=C lpstat -p 2>/dev/null || true; } |
@@ -1069,6 +1157,89 @@ EOF
 }
 
 # ------------------------------------------------------------------ run it
+# ------------------------------------------------------------------ --diagnose
+# What this machine sees of its USB printers and scanners, for when one is not found. It changes
+# nothing, and what it prints has no passwords; the printers' USB serial numbers are hidden.
+hide_serials() { sed -E -e 's/(serial=)[^ &]+/\1(hidden)/g' -e 's/(SerialNumber: ).*/\1(hidden)/I'; }
+
+diagnose() {
+  local path ids maker model ifs mark out cups_usb="" line pkg svc who=() seen=0 re=' 07[0-9a-f]{4} ' key hay qhay
+  say "What this machine sees  [installer $VERSION]"
+  info "System:   $(os_release_field PRETTY_NAME), $(uname -m), kernel $(uname -r)"
+  if [[ -r /proc/device-tree/model ]]; then info "Computer: $(tr -d '\000' </proc/device-tree/model)"; fi
+
+  say "USB devices the kernel sees  (a printer has an interface starting with 07)"
+  while IFS=$'\x1f' read -r path ids maker model ifs; do
+    [[ -n $path ]] || continue
+    mark=""; [[ " $ifs " =~ $re ]] && mark="   <- printer"
+    info "$path  $ids  ${maker:+$maker }${model:-(no name)}  [$ifs]$mark"
+  done < <(usb_sysfs_list)
+  [[ -n $(usb_sysfs_list) ]] || info "(none: this system does not list its USB devices)"
+
+  say "USB printers CUPS can list  (lpinfo -l -v)"
+  if command -v lpinfo >/dev/null && LC_ALL=C lpstat -r 2>/dev/null | grep -qx "scheduler is running"; then
+    cups_usb=$(timeout 60 lpinfo -l -v --include-schemes usb 2>&1 || true)
+    cups_usb=$(awk 'BEGIN { keep = 1 } /^Device:/ { keep = ($0 ~ /uri = usb:\/\//) } keep' <<<"$cups_usb")
+    if [[ -n $cups_usb ]]; then hide_serials <<<"$cups_usb" | sed 's/^/    /'; else info "(none: CUPS lists no USB printer)"; fi
+  else
+    info "(CUPS is not running or not installed)"
+  fi
+
+  say "Printers set up  (lpstat)"
+  { LC_ALL=C lpstat -v 2>&1 || true; } | hide_serials | sed 's/^/    /'
+  { LC_ALL=C lpstat -p -d 2>&1 || true; } | sed 's/^/    /'
+
+  say "Drivers and services"
+  for pkg in cups printer-driver-all printer-driver-hpcups ipp-usb sane-utils sane-airscan libsane-hpaio hplip-data; do
+    line=$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$pkg" 2>/dev/null || true)
+    if [[ $line == ii* ]]; then info "$pkg: ${line#*|}"; else info "$pkg: not installed"; fi
+  done
+  for svc in cups ipp-usb avahi-daemon "$APP"; do
+    line=$(systemctl is-active "$svc" 2>/dev/null || true)
+    info "service $svc: ${line:-unknown}"
+  done
+
+  say "Scanners  (scanimage -L, as the web app's user)"
+  if command -v scanimage >/dev/null; then
+    if id "$SERVICE_USER" >/dev/null 2>&1; then who=(runuser -u "$SERVICE_USER" --); fi
+    out=$(timeout 120 ${who[@]+"${who[@]}"} scanimage -L 2>&1 || true)
+    hide_serials <<<"${out:-(no output)}" | sed 's/^/    /'
+    if [[ $out == *dbus_connection* || $out == *D-Bus* ]]; then
+      info "That is HP's scanner driver failing because the D-Bus system service is not running here. Start it"
+      info "(sudo systemctl enable --now dbus) or, to go on without HP scanning: sudo apt-get purge libsane-hpaio"
+    fi
+  else
+    info "scanimage is not installed"
+  fi
+
+  say "Recent USB messages from the kernel  (dmesg)"
+  out=$({ dmesg 2>/dev/null | grep -i -E 'usb|printer' | tail -n 20 || true; } | hide_serials)
+  if [[ -n $out ]]; then sed 's/^/    /' <<<"$out"; else info "(nothing, or this system does not let this script read them)"; fi
+
+  say "In short"
+  hay=$(norm_model "$cups_usb")
+  qhay=$(norm_model "$({ LC_ALL=C lpstat -v; LC_ALL=C lpstat -l -p; } 2>/dev/null || true)")
+  while IFS=$'\x1f' read -r path ids maker model ifs; do
+    [[ -n $path ]] || continue
+    seen=1; key=$(norm_model "$model")
+    if [[ -n $key && $hay == *"$key"* ]]; then
+      if [[ $qhay == *"$key"* ]]; then
+        info "${maker:+$maker }${model}: the kernel sees it, CUPS lists it and it is set up."
+      else
+        info "${maker:+$maker }${model}: the kernel sees it and CUPS lists it, but it is not set up yet. Run: sudo bash install.sh"
+      fi
+    else
+      info "${maker:+$maker }${model:-(no name)} ($ids): the kernel sees it, but CUPS does not list it. Switch the printer off,"
+      info "    wait 10 seconds, switch it on, wait until its lights stop blinking, and run this again; plug it straight"
+      info "    into the Pi with a short cable, or try another USB port."
+      if [[ -n $key && $qhay == *"$key"* ]]; then info "    (A queue for it exists, but the printer does not answer.)"; fi
+    fi
+  done < <(usb_printers_seen)
+  (( seen )) || info "The kernel sees no USB printer. Check that it is switched on and its USB cable is plugged into the Pi."
+  info ""
+  info "Nothing was changed. If you ask someone for help, send them this text: it has no passwords."
+}
+
 main() {
   local args=("$@")  # kept for the sudo re-exec below; the parser consumes $@
   while [[ $# -gt 0 ]]; do
@@ -1082,6 +1253,7 @@ main() {
         [[ $LABEL_LANGUAGE == tspl || $LABEL_LANGUAGE == zpl || $LABEL_LANGUAGE == epl ]] ||
           die "--label-printer needs tspl, zpl or epl (not '$LABEL_LANGUAGE')" ;;
       -y|--yes) ASSUME_YES=1 ;;
+      --diagnose) DIAGNOSE=1 ;;
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
@@ -1095,6 +1267,7 @@ main() {
     if [[ ! -f $0 ]] || ! command -v sudo >/dev/null; then die "run this as root: sudo bash install.sh (from curl: ... | sudo bash)"; fi
     exec sudo bash "$0" ${args[@]+"${args[@]}"}
   fi
+  if (( DIAGNOSE )); then diagnose; exit 0; fi
   command -v apt-get >/dev/null || die "this installer needs a Debian-based system (Raspberry Pi OS, Debian, Ubuntu)"
   confirm
 
@@ -1152,12 +1325,25 @@ setup_scanner() {
     warn "Scanning is not installed, so the web page will not offer it."
     return 0
   fi
+  # HP all-in-ones (Ink Tank, DeskJet, ...) scan with HP's own SANE driver, "hpaio", which sane-utils
+  # does not include. It is small, so it is only added when an HP printer is plugged in.
+  local hp_added=0 rc=0
+  if hp_printer_connected && ! hpaio_installed; then
+    info "An HP printer is connected: installing HP's scanner driver (libsane-hpaio)..."
+    package_installed libsane-hpaio || hp_added=1
+    install_optional --no-install-recommends libsane-hpaio hplip-data ||
+      warn "Without it, an HP all-in-one cannot scan."
+  fi
   # SANE's own rule grants the access with setfacl, which needs the "acl" package; this rule
-  # does the same with plain group ownership, so it works without it.
+  # does the same with plain group ownership, so it works without it. HP's own rules do the same
+  # for its printers, but only at the moment the printer is plugged in, so the last two lines say it
+  # here as well: then it works at once, without replugging.
   cat >"$SCANNER_RULE" <<'EOF'
 # Written by usb-wifi-print's install.sh: the "scanner" group (the web app) may open USB scanners
-# that SANE supports. Remove this file to undo.
+# that SANE supports, and HP printers. Remove this file to undo.
 ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{libsane_matched}=="yes", GROUP="scanner", MODE="0664"
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03f0", ENV{ID_USB_INTERFACES}=="", IMPORT{builtin}="usb_id"
+ACTION!="remove", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="03f0", ENV{ID_USB_INTERFACES}=="*:0701??:*", GROUP="scanner", MODE="0664"
 EOF
   if command -v udevadm >/dev/null; then
     udevadm control --reload-rules 2>/dev/null || true
@@ -1166,12 +1352,23 @@ EOF
   fi
   info "Looking for scanners (takes a few seconds)..."
   local found line
-  found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null || true)
+  found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null) || rc=$?
+  if (( hp_added && rc >= 124 )); then
+    # HP's driver talks to the D-Bus system service; where there is none it makes scanimage abort, and
+    # then no scanner works at all. Better no HP scanning than none.
+    warn "HP's scanner driver made scanning fail on this system (usually the D-Bus system service is missing), so it was removed again."
+    apt-get purge -y libsane-hpaio >/dev/null 2>&1 || warn "Could not remove it. Run: sudo apt-get purge libsane-hpaio"
+    found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null || true)
+  fi
   if [[ -n $found ]]; then
     while IFS= read -r line; do info "Found scanner: $line"; done <<<"$found"
   elif [[ -n $(timeout 120 scanimage -f '%d%n' 2>/dev/null || true) ]]; then
     warn "A scanner is connected, but the web app is not allowed to use it."
     warn "Unplug the printer's USB cable, plug it back in, and re-run this script."
+  elif hp_printer_connected; then
+    info "No scanner found, although an HP printer is connected. That is fine if it cannot scan; if it can,"
+    info "check it is switched on, wait a minute and reload the web page, or see what this machine sees with:"
+    info "    sudo bash install.sh --diagnose"
   else
     info "No scanner found. That is fine if your printer cannot scan; otherwise check it is switched on."
   fi

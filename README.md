@@ -34,7 +34,7 @@ Or download and run it in one line, straight from GitHub (this works while the r
 public; a private one answers `404` to `curl`):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/refs/heads/claude/determined-johnson-8li62j/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh | sudo bash
 ```
 
 With a clone of a private repository, the one line is `git -C <clone> pull && sudo bash <clone>/install.sh`.
@@ -61,6 +61,7 @@ change), and only new ones are added.
 | `--office` | Also install LibreOffice so Word / Excel / PowerPoint files can be printed. Large download, and conversions are slow on a Pi. |
 | `--reset-printer` | Remove the setup of every USB printer and set up the ones connected now again (e.g. after replacing a printer). Printers that are not connected at that moment are removed. |
 | `--label-printer L` | Treat a USB printer that nothing else could set up as a label printer that speaks language `L`: `tspl` (TSC and many others), `zpl` (Zebra) or `epl` (older Zebra / Eltron). Only needed for a label printer the installer does not recognise by itself (see *Label printers*). |
+| `--diagnose` | Install nothing and change nothing: print what the Pi sees (USB devices, what CUPS lists, set-up printers, drivers, scanners, recent kernel messages) and, for each printer, where it gets stuck. Serial numbers are hidden and the text has no passwords, so it is safe to paste when asking for help. |
 | `--yes` | Do not ask for confirmation before installing. |
 
 ## Print from the web page
@@ -194,8 +195,12 @@ Each page shows up as a thumbnail with a **JPG** download; scan more pages, then
 
 Scanning uses SANE, the standard Linux scanner drivers. That covers most USB scanners and
 all-in-ones (the Canon MF3010 works with SANE's own `pixma` driver; no Canon download needed)
-and, through `sane-airscan`, modern driverless scanners. One person scans at a time; the
-page says when the scanner is busy.
+and, through `sane-airscan`, modern driverless scanners. HP all-in-ones (e.g. the Ink Tank 310) scan
+through HP's own SANE driver, `libsane-hpaio`, together with `hplip-data` (HP's table of models; without
+it the driver does not know the printer can scan). The installer adds both when an HP printer is plugged in.
+The driver needs the system's D-Bus service (every normal Pi OS / Ubuntu has it); if it made scanning
+fail, the installer removes it again and says so. One person scans at a time; the page says when the
+scanner is busy.
 
 ## Print directly from your devices
 
@@ -255,8 +260,13 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   little memory.
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
 - Scanning runs SANE's `scanimage`. The web app's user is in the `scanner` group, which SANE
-  allows to open supported USB scanners. Scanned pages are kept for 2 hours in the service's
+  allows to open supported USB scanners (a udev rule, `70-usb-wifi-print-scanner.rules`, gives HP
+  all-in-ones that group too). Scanned pages are kept for 2 hours in the service's
   private temporary folder, then deleted.
+- Finding printers: the installer asks CUPS which USB printers it can reach and, separately, which
+  USB printers the kernel sees (`/sys/bus/usb/devices`). While the kernel sees a printer that CUPS does
+  not list yet, it waits up to a minute (some printers take a while to answer after they are switched on),
+  and then names the printer that the kernel sees but CUPS never listed.
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
 ## Security
@@ -324,9 +334,28 @@ on a fresh Ubuntu that is usually its automatic updates, which can take a long w
 The installer waits for it (up to an hour) and then carries on. To see what it is:
 `ps aux | grep -E 'apt|dpkg|unattended'`. Do not switch the Pi off meanwhile.
 
-**A printer is missing from the page.** Check it is plugged in and switched on, then run
-`sudo bash install.sh` again: it adds printers that are not set up yet. If it still does not
-appear, see what the Pi sees:
+**A printer is missing from the page** (for example the HP Ink Tank 310). The installer only looks for
+printers when it runs: plug the printer in, **switch it on** (an HP can take up to a minute before it
+answers), and run `sudo bash install.sh` again. It adds printers that are not set up yet. If it still does
+not appear, ask the Pi what it sees; this changes nothing:
+
+```bash
+sudo bash install.sh --diagnose
+```
+
+The last part of the report ("In short") says, for each printer, whether the kernel sees it, whether CUPS
+lists it and whether it is set up. The usual reasons and what to do:
+
+- *The kernel sees it but CUPS does not list it* (the installer prints a warning that names the printer).
+  Switch the printer off, wait 10 seconds, switch it on, wait until its lights stop blinking and run the
+  installer again. Plug it straight into the Pi (not through a hub) with a short cable, or try another USB
+  port. A weak power supply for the Pi can also make USB devices drop out.
+- *The kernel does not see it either* (it is not in the "USB devices the kernel sees" list). That is the
+  cable, the USB port or the printer: try another cable and port, and check the printer is on.
+- *CUPS lists it but it is not set up.* Run the installer again and read what it says for that printer
+  (for example "No driver found").
+
+The same two checks by hand:
 
 ```bash
 lsusb                              # is the printer listed at all?
@@ -399,7 +428,10 @@ as the Pi (guest Wi-Fi networks often isolate devices from each other).
 cable is plugged into the Pi, wait a few seconds and reload the page. To see what the Pi finds:
 `sudo -u usbprint scanimage -L`. If `sudo scanimage -L` finds the scanner but the first command
 does not, the web app is not allowed to open it: unplug the USB cable, plug it back in, and
-re-run `sudo bash install.sh`.
+re-run `sudo bash install.sh`. For an HP printer, the scanner driver `libsane-hpaio` and HP's
+model table `hplip-data` must be installed (`dpkg -l libsane-hpaio hplip-data`); the installer adds
+them when it sees an HP printer, so run it again with the printer plugged in and switched on.
+`sudo bash install.sh --diagnose` shows the scanner part of the picture, too.
 
 **A job "disappears" without printing.** The printer's last error is shown on its card on the
 web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
