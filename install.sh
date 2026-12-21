@@ -2,7 +2,7 @@
 #
 # USB Wi-Fi Print Server - single-file installer for Raspberry Pi OS / Debian / Ubuntu.
 #
-#   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--yes]
+#   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--label-printer tspl|zpl|epl] [--yes]
 #
 # or straight from GitHub (it asks before changing anything):
 #
@@ -11,7 +11,9 @@
 # This one file is everything, including the web app (see write_app at the bottom).
 # Copy it to the Raspberry Pi, run it, and it:
 #   1. installs CUPS, printer drivers and the Python web stack
-#   2. finds every USB printer plugged in and creates a CUPS queue for each
+#   2. finds every USB printer plugged in and creates a CUPS queue for each (label printers such
+#      as TSC and Zebra get a raw queue: the web page prints PDFs and images on them in their own
+#      command language)
 #   3. shares the printers on your local network, so any PC / phone on the same Wi-Fi can
 #      print to them directly (IPP / AirPrint)
 #   4. installs a web page as a service that starts on boot: pick a printer and upload a file
@@ -23,14 +25,17 @@
 set -euo pipefail
 
 APP=usb-wifi-print
-VERSION=2026-12-17.4
+VERSION=2026-12-21.1
 INSTALL_DIR=/opt/$APP
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
 SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
+LABELS_FILE=$STATE_DIR/labels.json  # the label printers (queue -> language, resolution); read by the web app
+LABEL_SUPPORT_CHECKED=0
 PORT=9080
 OFFICE=0
 RESET_PRINTER=0
+LABEL_LANGUAGE=""  # --label-printer: the language of a label printer this script cannot recognise by itself
 ASSUME_YES=0
 
 # Canon's own Linux driver (UFR II / UFRII LT), for Canon lasers no open-source driver supports,
@@ -54,6 +59,10 @@ Usage: sudo bash install.sh [options]
   --port N          port for the web page (default $PORT)
   --reset-printer   remove the setup of every USB printer and set up the ones that are
                     connected now again (e.g. after replacing a printer)
+  --label-printer L treat a USB printer that nothing else could set up as a label printer
+                    that understands language L: tspl (TSC and most others), zpl (Zebra)
+                    or epl (old Zebra / Eltron). TSC, Zebra and printers that report their
+                    language are recognised without this.
   -y, --yes         do not ask for confirmation before installing
   -h, --help        show this help
 
@@ -96,8 +105,9 @@ install_packages() {
   #   ipp-usb             - driverless printing for modern USB printers
   #   cups-ipp-utils      - IPP tools used by CUPS' driverless support
   #   avahi-daemon        - announces the shared printer so phones/PCs find it, and http://<hostname>.local
+  #   fonts-dejavu-core   - the text on the test label of a label printer
   local failed=0
-  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon || failed=1
+  install_optional printer-driver-all ipp-usb cups-ipp-utils avahi-daemon fonts-dejavu-core || failed=1
 
   # Scanning, also optional:
   #   sane-utils    - scanimage and the SANE drivers for most USB scanners (Canon, Epson, ...)
@@ -597,10 +607,193 @@ already_set_up() {  # already_set_up <queue> <make-and-model>
   info "Already set up: ${desc:-$1} (queue '$1')"
 }
 
+# ------------------------------------------------------------ label printers
+# Label printers (TSC, Zebra, ...) understand their own command language, not PDF or PostScript, and
+# CUPS has no driver for most of them. Each one gets a "raw" queue (CUPS hands the data to the
+# printer untouched); the web app turns PDFs and images into the printer's language. labels.json
+# tells the app which queues those are and what it needs to know about them.
+
+# The value of a field of an IEEE-1284 device id such as "MFG:TSC;CMD:TSPL;MDL:TE244;": the first of
+# the given keys that is there.
+did_field() {  # did_field <device-id> <key>...
+  local -a parts=(); local part key id=$1; shift
+  IFS=';' read -ra parts <<<"$id" || true
+  for key in "$@"; do
+    for part in ${parts[@]+"${parts[@]}"}; do
+      part=${part#"${part%%[![:space:]]*}"}  # some printers put a space after the ";"
+      if [[ ${part^^} == "${key^^}:"* ]]; then printf '%s' "${part#*:}"; return 0; fi
+    done
+  done
+  return 1
+}
+
+is_tsc() {  # is_tsc <lower-case maker>: "tsc" or "tsc auto id technology", not just anything that starts with those letters
+  [[ $1 == tsc || $1 == "tsc "* || $1 == tsc-* ]]
+}
+
+# The command language of a label printer, from what it reports about itself (its "CMD:" field) or, if
+# that says nothing, from the maker: tspl (TSC and many others), zpl or epl (Zebra and copies of it).
+# "unknown" for a label printer whose own language is none of those; nothing, and a non-zero exit
+# status, for a printer that is not a label printer.
+label_language() {  # label_language <device-id> <make-and-model>
+  local cmds make model compact tok tspl=0 zpl=0 epl=0
+  local -a toks=()
+  cmds=$(did_field "$1" CMD "COMMAND SET" COMMANDSET || true)
+  cmds=${cmds^^}; cmds=${cmds//[,;\/]/ }
+  read -ra toks <<<"$cmds" || true
+  for tok in ${toks[@]+"${toks[@]}"}; do  # whole words: Godex's "EZPL" is not ZPL
+    case $tok in
+      TSPL|TSPL2|TSPL-EZ|TSPL_EZ|TSPLEZ) tspl=1 ;;
+      ZPL|ZPL2|ZPLII|ZPL-II|ZPL_II) zpl=1 ;;
+      EPL|EPL2|EPL-2|EPL_2) epl=1 ;;
+    esac
+  done
+  if (( tspl )); then echo tspl; return 0; fi
+  if (( zpl )); then echo zpl; return 0; fi
+  if (( epl )); then echo epl; return 0; fi
+  make=$(did_field "$1" MFG MANUFACTURER || true); make=${make:-${2%% *}}; make=${make,,}
+  model=$(did_field "$1" MDL MODEL || true); model=${model:-$2}; model=${model,,}
+  compact=${model//[^a-z0-9]/}
+  case $make in
+    tsc|"tsc "*|tsc-*) echo tspl ;;
+    zebra*|eltron*|ztc*)  # the old Eltron models (LP / TLP 28xx) speak EPL; their "-Z" versions and all newer ones ZPL
+      if [[ $compact =~ (tlp|lp)2[0-9]{3}z$ ]]; then echo zpl
+      elif [[ $compact =~ (tlp|lp)(2[0-9]{3}|3742) ]]; then echo epl
+      else echo zpl; fi ;;
+    godex*|argox*|sato*|datamax*|intermec*|honeywell*|postek*) echo unknown ;;
+    *) return 1 ;;
+  esac
+}
+
+# "dpi head_mm": the resolution and the printable width of a label printer, guessed from its model
+# name. The guess can be changed in labels.json, or on the web page (Advanced).
+label_defaults() {  # label_defaults <device-id> <make-and-model>
+  local make model dpi=203 head=104
+  make=$(did_field "$1" MFG MANUFACTURER || true); make=${make:-${2%% *}}; make=${make,,}
+  model=$(did_field "$1" MDL MODEL || true); model=${model:-$2}; model=${model,,}
+  if [[ $model =~ ([0-9]{3})[[:space:]-]*dpi ]]; then  # "ZTC ZD420-203dpi ZPL"
+    dpi=${BASH_REMATCH[1]}
+  elif is_tsc "$make" && [[ $model =~ [a-z]{2,3}-?([0-9])[0-9]{2} ]]; then  # TSC: TE244 is 203 dpi, TE344 300, TX600 600
+    case ${BASH_REMATCH[1]} in 3) dpi=300 ;; 6) dpi=600 ;; esac
+  fi
+  if is_tsc "$make" && [[ $model =~ (te|ta|da|tc|tx)[0-9] ]]; then head=108; fi  # 4.25 inch print head
+  printf '%s %s' "$dpi" "$head"
+}
+
+# Records, for the web app, that a queue is a label printer. An entry that is there already is kept,
+# so a value changed by hand survives running this script again (only a language still "unknown" is filled in).
+labels_remember() {  # labels_remember <queue> <language> <dpi> <head_mm> <make-and-model>
+  install -d -m 755 "$STATE_DIR"
+  python3 -I - "$LABELS_FILE" "$@" <<'PY'
+import json, os, sys
+path, queue, language, dpi, head, model = sys.argv[1:7]
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    data = {}
+if not isinstance(data, dict):
+    data = {}
+entry = data.get(queue)
+if not isinstance(entry, dict):
+    entry = {}
+if entry.get("language") in (None, "", "unknown"):  # "unknown" is only a placeholder; a value set by hand stays
+    entry["language"] = language
+entry.setdefault("dpi", int(dpi))
+entry.setdefault("head_mm", int(head))
+entry["model"] = model
+data[queue] = entry
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+}
+
+# Forgets the label printers whose queue no longer exists.
+labels_prune() {  # labels_prune <queue>...: the queues that exist
+  [[ -f $LABELS_FILE ]] || return 0
+  python3 -I - "$LABELS_FILE" "$@" <<'PY'
+import json, os, sys
+path, keep = sys.argv[1], set(sys.argv[2:])
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    sys.exit(0)
+if isinstance(data, dict) and any(k not in keep for k in data):
+    data = {k: v for k, v in data.items() if k in keep}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+PY
+}
+
+is_label_queue() {  # is_label_queue <queue>
+  [[ -f $LABELS_FILE ]] &&
+    python3 -I -c 'import json, sys; sys.exit(0 if sys.argv[2] in json.load(open(sys.argv[1])) else 1)' "$LABELS_FILE" "$1" 2>/dev/null
+}
+
+# The web app needs Pillow (to draw the label) and Ghostscript (to read PDFs) for label printers.
+ensure_label_support() {
+  (( LABEL_SUPPORT_CHECKED )) && return 0
+  LABEL_SUPPORT_CHECKED=1
+  command -v gs >/dev/null || apt_install ghostscript || warn "Ghostscript is missing: PDFs cannot be printed on label printers."
+  python3 -c 'import PIL' 2>/dev/null || apt_install python3-pil ||
+    warn "python3-pil is missing: images and PDFs cannot be printed on label printers."
+  return 0
+}
+
+# A label printer: a raw queue, and its entry in labels.json.
+setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model> <language>
+  local uri=$1 did=$2 mm=$3 lang=$4 name dpi head how
+  info "This is a label printer; it is set up so that the web page can print PDFs and images on it."
+  ensure_label_support
+  read -r dpi head < <(label_defaults "$did" "$mm")
+  name=$(queue_name_for "${mm:-Label printer}")
+  if ! add_queue "$name" "$uri" "${mm:-$name}" -m raw; then
+    warn "Could not set up the label printer '${mm:-$uri}'"
+    return 1
+  fi
+  labels_remember "$name" "$lang" "$dpi" "$head" "${mm:-$name}"
+  case $lang in
+    tspl) how="TSPL" ;; zpl) how="ZPL" ;; epl) how="EPL" ;;
+    *) how="" ;;
+  esac
+  if [[ -n $how ]]; then
+    info "Added '$name' as a label printer ($how, $dpi dpi)"
+  else
+    info "Added '$name' as a label printer. Its command language is not known: on the web page, under"
+    info "Advanced, choose TSPL, ZPL or EPL if it understands one; files that hold printer commands print as they are."
+  fi
+}
+
+# A label printer's queue from an earlier run: make sure labels.json still lists it (for example
+# after that file was deleted). Ordinary queues, which have a driver file, are not touched.
+refresh_label_entry() {  # refresh_label_entry <queue> <device-id> <make-and-model>
+  local lang dpi head
+  lang=$(label_language "$2" "$3" || true)
+  [[ -z $lang || $lang == unknown ]] && lang=${LABEL_LANGUAGE:-$lang}
+  [[ -n $lang && ! -e /etc/cups/ppd/$1.ppd ]] || return 0
+  read -r dpi head < <(label_defaults "$2" "$3")
+  labels_remember "$1" "$lang" "$dpi" "$head" "${3:-$1}"
+}
+
 # Picks a driver for one USB printer and creates its queue. Returns non-zero if it cannot.
 setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
-  local uri=$1 did=$2 mm=$3 ppd name _
+  local uri=$1 did=$2 mm=$3 ppd name lang _
   info "Found: ${mm:-$uri}"
+  lang=$(label_language "$did" "$mm" || true)
+  [[ $lang == unknown && -n $LABEL_LANGUAGE ]] && lang=$LABEL_LANGUAGE
+  if [[ -n $lang ]]; then  # a label printer has no driver to look for
+    setup_label_printer "$uri" "$did" "$mm" "$lang"
+    return
+  fi
   # The printer maker's own driver: HP's comes with the distribution, Canon's from Canon.
   if is_hp "$did" "$mm" && ! hp_driver_installed; then
     install_hp_driver || true
@@ -613,9 +806,17 @@ setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
       sleep 2
     done
   fi
+  if [[ -z $ppd && -n $LABEL_LANGUAGE ]]; then  # --label-printer: what no driver fits is a label printer
+    setup_label_printer "$uri" "$did" "$mm" "$LABEL_LANGUAGE"
+    return
+  fi
   if [[ -z $ppd ]]; then
     warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
     explain_no_driver "$did" "$mm"
+    if ! is_hp "$did" "$mm" && ! is_canon "$did" "$mm"; then
+      info "  A label or barcode printer? Run this again as: sudo bash install.sh --label-printer tspl"
+      info "  (tspl for TSC and most others, zpl for Zebra, epl for old Zebra / Eltron models)"
+    fi
     return 1
   fi
   name=$(queue_name_for "${mm:-USB printer}")
@@ -686,10 +887,16 @@ setup_printers() {
     connected=1
     if [[ -n ${queue_of[$uri]:-} ]]; then
       already_set_up "${queue_of[$uri]}" "$mm"
+      refresh_label_entry "${queue_of[$uri]}" "$did" "$mm"
     else
       setup_usb_printer "$uri" "$did" "$mm" || true
     fi
   done <<<"$devices"
+
+  local -a existing=()
+  while IFS= read -r name; do existing+=("$name"); done < <({ LC_ALL=C lpstat -p 2>/dev/null || true; } |
+                                                            awk '$1 == "printer" { print $2 }')
+  labels_prune ${existing[@]+"${existing[@]}"}
 
   first=$(usb_queues | awk -F '\037' 'NR == 1 { print $1 }')
   if [[ -z $first ]]; then
@@ -762,10 +969,12 @@ PY
 install_app() {
   say "Installing the web app"
   id -u "$SERVICE_USER" >/dev/null 2>&1 ||
-    useradd --system --user-group --home-dir "$STATE_DIR" --create-home --shell /usr/sbin/nologin "$SERVICE_USER"
+    useradd --system --user-group --home-dir "$STATE_DIR" --no-create-home --shell /usr/sbin/nologin "$SERVICE_USER"
   # SANE lets the "scanner" group open supported USB scanners
   getent group scanner >/dev/null || groupadd --system scanner
   usermod -aG scanner "$SERVICE_USER"
+  # the folder may exist already (label printers are listed in it before this runs): the app saves its settings there
+  install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 755 "$STATE_DIR"
 
   write_app
 
@@ -778,6 +987,7 @@ Wants=cups.service
 [Service]
 User=$SERVICE_USER
 Environment=PORT=$PORT
+Environment=STATE_DIR=$STATE_DIR
 ExecStart=/usr/bin/python3 $INSTALL_DIR/app.py
 Restart=on-failure
 RestartSec=3
@@ -835,11 +1045,15 @@ confirm() {
   if (( RESET_PRINTER )); then
     reset_line=$'\n'"  --reset-printer: every USB printer setup is removed and set up again."
   fi
+  if [[ -n $LABEL_LANGUAGE ]]; then
+    reset_line+=$'\n'"  --label-printer $LABEL_LANGUAGE: a USB printer no driver fits is set up as a ${LABEL_LANGUAGE^^} label printer."
+  fi
   cat <<EOF
 
 USB Wi-Fi Print Server, installer $VERSION, on $(hostname):
   - installs CUPS, printer drivers (the printer maker's own where one is needed) and a web app
   - sets up every USB printer that is plugged in and switched on, and shares it on your network
+    (label printers such as TSC and Zebra print PDFs and images through the web page)
   - starts a web page on port $PORT to print and scan from any device, also after every reboot
   - repairs what would stop the install, if it finds any: an unfinished package install, or
     system files a power cut left empty or damaged (by reinstalling their packages)$updates_line
@@ -861,6 +1075,12 @@ main() {
     case $1 in
       --office) OFFICE=1 ;;
       --reset-printer|--reset-printers) RESET_PRINTER=1 ;;
+      --label-printer|--label-printer=*)
+        if [[ $1 == *=* ]]; then LABEL_LANGUAGE=${1#*=}
+        else [[ $# -ge 2 ]] || die "--label-printer needs a language: tspl, zpl or epl"; LABEL_LANGUAGE=$2; shift; fi
+        LABEL_LANGUAGE=${LABEL_LANGUAGE,,}
+        [[ $LABEL_LANGUAGE == tspl || $LABEL_LANGUAGE == zpl || $LABEL_LANGUAGE == epl ]] ||
+          die "--label-printer needs tspl, zpl or epl (not '$LABEL_LANGUAGE')" ;;
       -y|--yes) ASSUME_YES=1 ;;
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -906,9 +1126,18 @@ main() {
   while IFS=$'\x1f' read -r name uri; do
     [[ -n $name ]] || continue
     info ""
-    info "$(queue_description "$name") - add it as a network printer on your devices (phones find it by themselves):"
-    info "    Mac / Linux / Android:  ipp://${ip:-$host}:631/printers/$name"
-    info "    Windows:                http://${ip:-$host}:631/printers/$name"
+    if is_label_queue "$name"; then
+      info "$(queue_description "$name") - a label printer. Print labels (PDF or image) from the web page above."
+      info "First time: choose the label size there and press Print test label; after loading a roll press Calibrate, where the page offers it."
+      info "To print from your own software on a PC instead, add it by address and choose the printer maker's own driver"
+      info "(the data goes to the printer as it is). Phones cannot print to it."
+      info "    Mac / Linux:  ipp://${ip:-$host}:631/printers/$name"
+      info "    Windows:      http://${ip:-$host}:631/printers/$name"
+    else
+      info "$(queue_description "$name") - add it as a network printer on your devices (phones find it by themselves):"
+      info "    Mac / Linux / Android:  ipp://${ip:-$host}:631/printers/$name"
+      info "    Windows:                http://${ip:-$host}:631/printers/$name"
+    fi
   done < <(usb_queues)
   (( printer_ok )) || warn "No printer is set up yet, so printing will not work until it is (see above)."
 }
@@ -958,10 +1187,14 @@ write_app() {
 
 Open the page from any device on the LAN, pick one of the printers attached to this machine
 and a file, and it is printed. Printing itself is done by CUPS (`lp`); this app is only the
-upload form and a status view. If the machine has a scanner (SANE's `scanimage`), the page can
-also scan pages and save them as JPG or PDF.
+upload form and a status view. Label printers (TSC, Zebra, ...) do not understand PDF: for them
+the app turns the file into a bitmap of one label and sends it in the printer's own language.
+If the machine has a scanner (SANE's `scanimage`), the page can also scan pages and save them
+as JPG or PDF.
 """
+import glob
 import io
+import json
 import os
 import re
 import secrets
@@ -977,9 +1210,9 @@ from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
 try:
-    from PIL import Image
-except ImportError:  # scanning needs Pillow; printing does not
-    Image = None
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+except ImportError:  # scanning and label printing need Pillow; printing on paper does not
+    Image = ImageDraw = ImageFont = ImageOps = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "9080"))
@@ -1131,8 +1364,10 @@ def to_pdf(src, outdir):
     return pdf
 
 
-def submit(printer, path, title, copies, pages, sides, color):
+def submit(printer, path, title, copies, pages, sides, color, raw=False):
     cmd = ["lp", "-d", printer, "-n", str(copies), "-t", title]
+    if raw:  # printer commands: CUPS passes them to the printer untouched
+        cmd += ["-o", "raw"]
     if pages:
         cmd += ["-P", pages]
     if sides:
@@ -1144,6 +1379,613 @@ def submit(printer, path, title, copies, pages, sides, color):
     if r.returncode != 0 or not m:
         raise RuntimeError((r.stderr or r.stdout).strip() or "lp failed")
     return int(m.group(1))
+
+
+# ------------------------------------------------------------------ label printers
+# A label printer (TSC, Zebra, ...) understands its own command language, not PDF. install.sh
+# gives each one a "raw" CUPS queue (CUPS hands the data over untouched) and lists it, with its
+# language and resolution, in labels.json. Here an upload becomes a bitmap of exactly one label,
+# wrapped in the printer's commands.
+STATE_DIR = os.environ.get("STATE_DIR") or "/var/lib/usb-wifi-print"
+LABELS_FILE = os.path.join(STATE_DIR, "labels.json")                  # written by install.sh
+LABEL_SETTINGS_FILE = os.path.join(STATE_DIR, "label-settings.json")  # remembered from this page
+LANGUAGES = {"tspl": "TSPL", "zpl": "ZPL", "epl": "EPL"}
+LABEL_IMAGE_TYPES = {"png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "webp"}
+LABEL_COMMAND_TYPES = {"zpl", "tspl", "epl", "prn", "raw", "cmd", "bin", "txt"}  # sent as they are
+LABEL_TYPES = {"pdf"} | LABEL_IMAGE_TYPES | LABEL_COMMAND_TYPES | (OFFICE_TYPES if SOFFICE else set())
+LABEL_MAX_PAGES = 50
+LABEL_MAX_PIXELS = 40_000_000  # per label: a mistyped size must not use up the machine's memory
+LABEL_MARGIN_MM = 1.0          # kept free around the artwork, since labels shift a little in the printer
+GHOSTSCRIPT = shutil.which("gs")
+MEDIA = ("gap", "mark", "continuous")
+INVERT = bytes(range(255, -1, -1))
+
+DEFAULT_LABEL = {
+    "width_mm": 100.0, "height_mm": 150.0,  # the common 4 x 6 inch shipping label
+    "media": "gap",                         # gaps between the labels, a black mark, or a continuous roll
+    "gap_mm": 3.0,
+    "darkness": None,                       # None: the printer's own setting; otherwise 0-15
+    "rotate": "auto",                       # or clockwise degrees: 0, 90, 180, 270
+    "trim": True,                           # cut off blank margins so that the artwork fills the label
+    "dither": False,                        # dots for photos, instead of sharp black and white
+    "language": "",                         # "": as detected; or "tspl", "zpl", "epl"
+    "dpi": 0,                               # 0: as detected
+}
+
+settings_lock = threading.Lock()
+
+
+class LabelError(Exception):
+    """Something wrong with a file or a setting, worded for the person at the web page."""
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_json(path, data):
+    """Saves atomically; does nothing (the page still works) if the folder is not writable."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def number_in(low, high, what):
+    def parse(value):
+        try:
+            x = float(value)
+        except (TypeError, ValueError):
+            raise LabelError("%s must be a number." % what) from None
+        if not low <= x <= high:  # false for NaN too
+            raise LabelError("%s must be between %g and %g." % (what, low, high))
+        return x
+    return parse
+
+
+def one_of(options, what):
+    def parse(value):
+        value = str(value if value is not None else "").strip().lower()
+        if value not in options:
+            raise LabelError("Unknown %s." % what)
+        return value
+    return parse
+
+
+def parse_flag(value):
+    return value if isinstance(value, bool) else str(value).strip().lower() in ("1", "true", "on", "yes")
+
+
+def parse_darkness(value):
+    return None if value in (None, "") else int(number_in(0, 15, "Darkness")(value))
+
+
+def parse_dpi(value):
+    return 0 if value in (None, "", 0, "0") else int(number_in(100, 1200, "Resolution")(value))
+
+
+def parse_rotate(value):
+    value = str(value).strip().lower()
+    if value in ("", "auto"):
+        return "auto"
+    if value in ("0", "90", "180", "270"):
+        return int(value)
+    raise LabelError("Rotation must be Auto, 0, 90, 180 or 270.")
+
+
+SETTING_PARSERS = {
+    "width_mm": number_in(10, 220, "Label width"),
+    "height_mm": number_in(5, 600, "Label height"),
+    "media": one_of(MEDIA, "label type"),
+    "gap_mm": number_in(0.5, 25, "Gap"),
+    "darkness": parse_darkness,
+    "rotate": parse_rotate,
+    "trim": parse_flag,
+    "dither": parse_flag,
+    "language": one_of(("",) + tuple(LANGUAGES), "printer language"),
+    "dpi": parse_dpi,
+}
+
+
+def label_settings(form=None, saved=None):
+    """The settings for one job: the defaults, then what was remembered for this printer (bad
+    values in that file are skipped), then what the page sent (bad values are an error)."""
+    s = dict(DEFAULT_LABEL)
+    for source, strict in ((saved, False), (form, True)):
+        for key, parse in SETTING_PARSERS.items():
+            if source and key in source and source[key] is not None:
+                try:
+                    s[key] = parse(source[key])
+                except LabelError:
+                    if strict:
+                        raise
+    return s
+
+
+def as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def label_state(meta, s):
+    """The printer's command language and resolution: what the settings say, else what was detected."""
+    dpi = as_int(s["dpi"]) or as_int(meta.get("dpi")) or 203
+    return s["language"] or str(meta.get("language") or ""), max(100, min(1200, dpi))
+
+
+def label_size_px(s, dpi):
+    w = max(8, round(s["width_mm"] * dpi / 25.4))
+    h = max(8, round(s["height_mm"] * dpi / 25.4))
+    if w * h > LABEL_MAX_PIXELS:
+        raise LabelError("A %g x %g mm label is too large to print at %d dpi." % (s["width_mm"], s["height_mm"], dpi))
+    return w, h
+
+
+def label_info(meta, saved):
+    """What the web page needs to know about a label printer (None for an ordinary printer)."""
+    if not isinstance(meta, dict):
+        return None
+    s = label_settings(None, saved)
+    language, dpi = label_state(meta, s)
+    try:
+        head = float(meta.get("head_mm") or 0)
+    except (TypeError, ValueError):
+        head = 0.0
+    return {"language": language, "language_name": LANGUAGES.get(language, ""),
+            "detected": str(meta.get("language") or ""), "detected_name": LANGUAGES.get(str(meta.get("language") or ""), ""),
+            "dpi": dpi, "detected_dpi": as_int(meta.get("dpi")), "head_mm": head, "settings": s,
+            "calibrate": language in ("tspl", "zpl"), "ready": bool(Image and GHOSTSCRIPT)}
+
+
+def remember_settings(name, s):
+    with settings_lock:
+        data = read_json(LABEL_SETTINGS_FILE)
+        data[name] = s
+        write_json(LABEL_SETTINGS_FILE, data)
+
+
+# ---- files -> label bitmaps
+def to_gray(im):
+    """An 8-bit grayscale copy of an image, with transparency shown as white."""
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA"))
+    elif im.mode.startswith(("I", "F")):  # 16-bit and float images: bring the range down to 0-255
+        im = im.point(lambda v: v * (1 / 256))
+    return im.convert("L")
+
+
+def image_pages(path, ext):
+    if Image is None:
+        raise LabelError("Printing images on a label printer needs the python3-pil package. Run install.sh again.")
+    try:
+        with Image.open(path) as im:
+            if im.width * im.height > 60_000_000:
+                raise LabelError("This image is too large (the limit is 60 megapixels).")
+            frames = min(getattr(im, "n_frames", 1), LABEL_MAX_PAGES) if ext in ("tif", "tiff") else 1
+            pages = []
+            for i in range(frames):
+                im.seek(i)
+                pages.append(to_gray(ImageOps.exif_transpose(im) if i == 0 else im))
+        return pages
+    except (OSError, ValueError, SyntaxError, EOFError, Image.DecompressionBombError) as exc:
+        raise LabelError("Could not read this image: %s" % (str(exc) or type(exc).__name__)) from None
+
+
+def render_pdf(path, dpi, tmp, tag, first, last):
+    """The pages of a PDF as grayscale images, drawn by Ghostscript at the given resolution."""
+    if GHOSTSCRIPT is None:
+        raise LabelError("Printing PDFs on a label printer needs Ghostscript. Run install.sh again.")
+    if Image is None:
+        raise LabelError("Printing PDFs on a label printer needs the python3-pil package. Run install.sh again.")
+    folder = os.path.join(tmp, "pdf-" + tag)
+    os.makedirs(folder)
+    cmd = ["sh", "-c", 'ulimit -v 1572864 2>/dev/null; exec "$@"', "sh",  # a runaway page must not take the machine down
+           GHOSTSCRIPT, "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dUseCropBox", "-sDEVICE=pnggray", "-r%d" % dpi,
+           "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-dFirstPage=%d" % first, "-dLastPage=%d" % last,
+           "-sOutputFile=" + os.path.join(folder, "p%03d.png"), path]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    except subprocess.TimeoutExpired:
+        raise LabelError("Drawing the PDF took too long.") from None
+    files = sorted(glob.glob(os.path.join(folder, "p*.png")))
+    if not files:
+        reason = ((r.stderr or r.stdout).strip().splitlines() or ["no pages"])[-1]
+        raise LabelError("Could not read this PDF: " + reason[:160])
+    pages = []
+    for f in files:
+        with Image.open(f) as im:
+            pages.append(im.convert("L"))
+    return pages
+
+
+def trim_white(im):
+    """The artwork without its blank margins (near white counts as blank); unchanged if there is none."""
+    box = ImageOps.invert(im).point(lambda v: 255 if v > 24 else 0).getbbox()
+    return im.crop(box) if box else im
+
+
+def turned(im, clockwise):
+    t = getattr(Image, "Transpose", Image)
+    name = {90: "ROTATE_270", 180: "ROTATE_180", 270: "ROTATE_90"}.get(clockwise)  # PIL turns counter-clockwise
+    return im.transpose(getattr(t, name)) if name else im
+
+
+def label_content(gray, s, w, h):
+    """The artwork for the label: turned as asked, and without its blank margins."""
+    gray = turned(gray, s["rotate"]) if s["rotate"] in (90, 180, 270) else gray
+    if s["trim"]:
+        gray = trim_white(gray)
+    if s["rotate"] == "auto":  # wide artwork on tall labels (or the reverse): a quarter turn, like CUPS' "landscape"
+        cw, ch = gray.size
+        if (cw > ch * 1.05 and w < h * 0.95) or (ch > cw * 1.05 and h < w * 0.95):
+            gray = turned(gray, 270)
+    return gray
+
+
+def fit_scale(size, w, h, dpi):
+    margin = round(LABEL_MARGIN_MM * dpi / 25.4)
+    scale = min(max(1, w - 2 * margin) / size[0], max(1, h - 2 * margin) / size[1])
+    if abs(scale - 1) <= 0.04 and size[0] <= w and size[1] <= h:
+        return 1.0  # already label-sized (a PDF made for this label): keep its pixels, no resampling blur
+    return scale
+
+
+def compose(content, s, w, h, dpi):
+    """One label: the artwork scaled to fit and centred on white, as a black-and-white image
+    padded on the right to a whole number of bytes (those extra dots stay white)."""
+    scale = fit_scale(content.size, w, h, dpi)
+    if scale != 1.0:
+        resampling = getattr(Image, "Resampling", Image)
+        if scale < 1:
+            method = resampling.LANCZOS
+        elif abs(scale - round(scale)) < 0.02:
+            method = resampling.NEAREST  # whole-number enlargement (QR codes, barcodes): keep the edges sharp
+        else:
+            method = resampling.BICUBIC
+        content = content.resize((max(1, round(content.width * scale)), max(1, round(content.height * scale))), method)
+    content = content.crop((0, 0, min(content.width, w), min(content.height, h)))
+    sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
+    sheet.paste(content, ((w - content.width) // 2, (h - content.height) // 2))
+    if s["dither"]:
+        return sheet.convert("1")  # Floyd-Steinberg dots, for photos
+    return sheet.point(lambda v: 255 if v >= 128 else 0, "1")
+
+
+def pdf_label_pages(path, s, w, h, dpi, tmp):
+    pages = []
+    for number, gray in enumerate(render_pdf(path, dpi, tmp, "a", 1, LABEL_MAX_PAGES), start=1):
+        content = label_content(gray, s, w, h)
+        scale = fit_scale(content.size, w, h, dpi)
+        if scale > 1.15:  # small artwork on a big page: draw the page again, larger, so that it stays sharp
+            dpi2 = min(1200, int(dpi * scale) + 1)
+            if gray.width * gray.height * (dpi2 / dpi) ** 2 <= LABEL_MAX_PIXELS:
+                content = label_content(render_pdf(path, dpi2, tmp, "b%d" % number, number, number)[0], s, w, h)
+        pages.append(compose(content, s, w, h, dpi))
+    return pages
+
+
+def label_pages(path, ext, s, w, h, dpi, tmp):
+    """One black-and-white image per label for a PDF or image file."""
+    if Image is None:
+        raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
+    if ext == "pdf":
+        return pdf_label_pages(path, s, w, h, dpi, tmp)
+    return [compose(label_content(gray, s, w, h), s, w, h, dpi) for gray in image_pages(path, ext)]
+
+
+# ---- the printer languages (checked against TSC's TSPL manual and the CUPS label filter)
+def mm_text(value):
+    return ("%.2f" % value).rstrip("0").rstrip(".")
+
+
+def tspl_job(pages, w, h, s, copies):
+    """TSPL / TSPL2 (TSC and many other label printers). BITMAP data: a 0 bit is a printed dot."""
+    wbytes = (w + 7) // 8
+    head = ["SIZE %s mm,%s mm" % (mm_text(s["width_mm"]), mm_text(s["height_mm"])),
+            {"gap": "GAP %s mm,0 mm" % mm_text(s["gap_mm"]), "mark": "BLINE 2 mm,0 mm", "continuous": "GAP 0,0"}[s["media"]],
+            "DIRECTION 1,0",  # kept in the printer's memory, so always said: 1,0 is upright
+            "REFERENCE 0,0"]
+    if s["darkness"] is not None:
+        head.append("DENSITY %d" % s["darkness"])
+    out = bytearray(("\r\n".join(head) + "\r\n").encode())
+    for page in pages:
+        out += b"CLS\r\nBITMAP 0,0,%d,%d,0," % (wbytes, h) + page.tobytes() + b"\r\nPRINT 1,%d\r\n" % copies
+    return bytes(out)
+
+
+def zpl_job(pages, w, h, s, copies):
+    """ZPL II (Zebra and the many printers that copy it). ^GFA data: a 1 bit is a printed dot."""
+    wbytes = (w + 7) // 8
+    tracking = {"gap": "^MNY", "mark": "^MNM", "continuous": "^LL%d\n^MNN" % h}[s["media"]]
+    out = []
+    for page in pages:
+        data = page.tobytes().translate(INVERT)
+        if s["darkness"] is not None:
+            out.append("~SD%02d" % (s["darkness"] * 2))  # ZPL's darkness goes from 0 to 30
+        out.append("^XA\n^PON\n^PW%d\n^LH0,0\n%s\n^PQ%d,0,0,N\n^FO0,0^GFA,%d,%d,%d,%s^FS\n^XZ"
+                   % (w, tracking, copies, len(data), len(data), wbytes, data.hex().upper()))
+    return ("\n".join(out) + "\n").encode("ascii")
+
+
+def epl_job(pages, w, h, s, copies):
+    """EPL2 (older Zebra / Eltron). GW data: a 0 bit is a printed dot. The label length is
+    left to the printer, as CUPS' own driver does."""
+    wbytes = (w + 7) // 8
+    blank = b"\xff" * wbytes
+    out = bytearray()
+    for page in pages:
+        data = page.tobytes()
+        out += b"\nN\n"
+        if s["darkness"] is not None:
+            out += b"D%d\n" % s["darkness"]
+        out += b"q%d\n" % (wbytes * 8)
+        for y in range(h):
+            row = data[y * wbytes:(y + 1) * wbytes]
+            if row != blank:
+                out += b"GW0,%d,%d,1\n" % (y, wbytes) + row + b"\n"
+        out += b"P%d\n" % copies
+    return bytes(out)
+
+
+def label_job(language, pages, w, h, s, copies):
+    build = {"tspl": tspl_job, "zpl": zpl_job, "epl": epl_job}.get(language)
+    if build is None:
+        raise LabelError("The command language of this printer is not known. Choose TSPL, ZPL or EPL under "
+                         "Advanced, or send a file that already holds printer commands (.zpl, .tspl, .epl).")
+    return build(pages, w, h, s, copies)
+
+
+def calibrate_job(language, s):
+    """Makes the printer feed labels to measure them (after loading a new roll)."""
+    if s["media"] == "continuous":
+        raise LabelError("A continuous roll has nothing to calibrate.")
+    if language == "tspl":
+        head = "SIZE %s mm,%s mm\r\n" % (mm_text(s["width_mm"]), mm_text(s["height_mm"]))
+        if s["media"] == "mark":
+            return (head + "BLINE 2 mm,0 mm\r\nBLINEDETECT\r\n").encode()
+        return (head + "GAP %s mm,0 mm\r\nGAPDETECT\r\n" % mm_text(s["gap_mm"])).encode()
+    if language == "zpl":
+        return b"~JC\n"
+    raise LabelError("This page cannot calibrate this kind of printer. Use the printer's own calibration (see its manual).")
+
+
+def looks_like_commands(path):
+    """True if a file starts like ZPL, TSPL or EPL (a text file is sent to the printer only then)."""
+    with open(path, "rb") as f:
+        head = f.read(300).lstrip(b"\xef\xbb\xbf \t\r\n")
+    return bool(re.match(rb"(\^XA|\^[A-Z]{2}|~[A-Z]{2}|CT~~|SIZE[ \t]|CLS\b|GAP[ \t]|DIRECTION[ \t]|N\r?\n|q\d+\r?\n)", head))
+
+
+# ---- test label
+FONT_FILES = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+              "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf")
+
+
+def label_font(size):
+    for path in FONT_FILES:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size)  # Pillow 10.1 and later have a scalable built-in font
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def test_page(printer, s, w, h, dpi, language):
+    """A label for checking the printer: its edges, which way is up, the size and the darkness."""
+    px = dpi / 25.4
+    h_mm = h / px
+    sheet = Image.new("L", ((w + 7) // 8 * 8, h), 255)
+    d = ImageDraw.Draw(sheet)
+    line = max(2, round(0.3 * px))
+    d.rectangle([0, 0, w - 1, h - 1], outline=0, width=line)  # the label's edges
+    for i in range(1, int(max(w, h) / px / 10) + 1):          # rulers: a tick every 10 mm, longer every 50 mm
+        tick = round((6 if i % 5 == 0 else 3) * px)
+        pos = round(i * 10 * px)
+        if pos < w - tick:
+            d.line([pos, 0, pos, tick], fill=0, width=line)
+        if pos < h - tick:
+            d.line([0, pos, tick, pos], fill=0, width=line)
+    cx = w // 2
+    arrow = round(3.5 * px)
+    top = round(2.5 * px)
+    d.polygon([(cx, top), (cx - arrow, top + round(arrow * 1.4)), (cx + arrow, top + round(arrow * 1.4))], fill=0)
+    spec = "%s x %s mm - %d dpi - %s" % (mm_text(s["width_mm"]), mm_text(s["height_mm"]), dpi, LANGUAGES.get(language, "?"))
+    if h_mm >= 70:
+        lines = [("TOP", 6), ("Label test", 7), (printer, 4.5), (spec, 3.6),
+                 ("The border must show on all four sides.", 3.2), ("Upside down? Set Rotate to 180.", 3.2)]
+    elif h_mm >= 35:
+        lines = [("TOP", 5), ("Label test", 5), (spec, 3)]
+    else:
+        lines = [("TOP", 4), (spec, 3)]
+    boxes = h_mm >= 70
+    box = round(10 * px)
+    floor = h - (box + round(5 * px) if boxes else round(3 * px))
+    y = top + arrow * 1.4 + 1.5 * px
+    height = sum(size * px * 1.45 for _, size in lines)
+    factor = min(1.0, (floor - y) / height) if height else 1.0
+    for text, size in lines:
+        font_px = max(8, round(size * px * factor))
+        font = label_font(font_px)
+        while font_px > 8 and d.textlength(text, font=font) > w - 6 * px:  # shrink to fit the width
+            font_px -= 1
+            font = label_font(font_px)
+        d.text((cx - d.textlength(text, font=font) / 2, y), text, fill=0, font=font)
+        y += size * px * 1.45 * factor
+    if boxes:  # a solid square and a fine checkerboard: they show how dark and sharp the printing is
+        base = h - round(3 * px) - box
+        left = round(3 * px)
+        d.rectangle([left, base, left + box, base + box], fill=0)
+        cell = max(1, round(0.5 * px))
+        left += box + round(3 * px)
+        for r in range(box // cell):
+            for c in range(box // cell):
+                if (r + c) % 2 == 0:
+                    d.rectangle([left + c * cell, base + r * cell, left + (c + 1) * cell - 1, base + (r + 1) * cell - 1], fill=0)
+        font = label_font(max(8, round(4 * px)))
+        d.text((w - round(3 * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
+    return sheet.point(lambda v: 255 if v >= 128 else 0, "1")
+
+
+# ---- sending
+def label_target(form):
+    """The label printer a request is for: (queue, description, settings, language, dpi, width, height in dots)."""
+    printers, default = get_printers()
+    name = form.get("printer") or default or ""
+    meta = read_json(LABELS_FILE).get(name) if name in printers else None
+    if not isinstance(meta, dict):
+        raise LabelError("That is not a label printer. Reload the page.")
+    s = label_settings(form, read_json(LABEL_SETTINGS_FILE).get(name))
+    language, dpi = label_state(meta, s)
+    w, h = label_size_px(s, dpi)
+    return name, printers[name]["info"], s, language, dpi, w, h
+
+
+def upload_ext(upload):
+    name = os.path.basename(upload.filename or "")
+    return name, os.path.splitext(name)[1].lower().lstrip(".")
+
+
+def upright(s):
+    """Settings for a Word / Excel / PowerPoint page: "Automatic" does not turn it, since text should
+    stay upright (shipping labels are what the automatic quarter turn is for). A turn chosen by hand still applies."""
+    return {**s, "rotate": 0} if s["rotate"] == "auto" else s
+
+
+def label_job_file(path, ext, language, s, w, h, dpi, tmp, copies):
+    """Writes what to send to the printer: returns (file, copies CUPS should make of it, labels in it)."""
+    if ext in LABEL_COMMAND_TYPES:
+        if ext == "txt" and not looks_like_commands(path):
+            raise LabelError("A text file is only printed on a label printer if it holds printer commands (ZPL, TSPL or EPL). "
+                             "Print the label as a PDF or an image instead.")
+        return path, copies, 1
+    if ext in OFFICE_TYPES:
+        path, ext, s = to_pdf(path, tmp), "pdf", upright(s)
+    pages = label_pages(path, ext, s, w, h, dpi, tmp)
+    out = os.path.join(tmp, "label.prn")
+    with open(out, "wb") as f:
+        f.write(label_job(language, pages, w, h, s, copies))
+    return out, 1, len(pages)
+
+
+def print_labels(form, uploads):
+    try:
+        name, info, s, language, dpi, w, h = label_target(form)
+        copies = max(1, min(99, int(form.get("copies", "1"))))
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except ValueError:
+        return jsonify(error="Copies must be a number."), 400
+    results = []
+    for upload in uploads:
+        original, ext = upload_ext(upload)
+        if ext not in LABEL_TYPES:
+            results.append({"name": original, "ok": False, "error": f"Unsupported file type .{ext} for a label printer"})
+            continue
+        with tempfile.TemporaryDirectory(prefix="label-") as tmp:
+            path = os.path.join(tmp, "upload." + ext)
+            upload.save(path)
+            try:
+                path, n, count = label_job_file(path, ext, language, s, w, h, dpi, tmp, copies)
+                job_id = submit(name, path, secure_filename(original) or "upload", n, "", None, None, raw=True)
+            except (LabelError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                results.append({"name": original, "ok": False, "error": str(exc)})
+                continue
+        recent_jobs.appendleft({"id": job_id, "printer": name, "name": original, "copies": copies,
+                                "time": time.strftime("%H:%M:%S")})
+        results.append({"name": original, "ok": True, "job": job_id, "labels": count})
+    if any(r["ok"] for r in results):
+        remember_settings(name, s)
+    return jsonify(results=results)
+
+
+def send_label_data(name, data, title):
+    with tempfile.TemporaryDirectory(prefix="label-") as tmp:
+        path = os.path.join(tmp, "job.prn")
+        with open(path, "wb") as f:
+            f.write(data)
+        job_id = submit(name, path, title, 1, "", None, None, raw=True)
+    recent_jobs.appendleft({"id": job_id, "printer": name, "name": title, "copies": 1, "time": time.strftime("%H:%M:%S")})
+    return job_id
+
+
+@app.route("/api/label/preview", methods=["POST"])
+def api_label_preview():
+    try:
+        name, info, s, language, dpi, w, h = label_target(request.form)
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            raise LabelError("Choose a file first.")
+        original, ext = upload_ext(upload)
+        if ext not in LABEL_TYPES:
+            raise LabelError(f"Unsupported file type .{ext} for a label printer")
+        with tempfile.TemporaryDirectory(prefix="label-") as tmp:
+            path = os.path.join(tmp, "upload." + ext)
+            upload.save(path)
+            if ext in LABEL_COMMAND_TYPES:
+                if ext == "txt" and not looks_like_commands(path):
+                    raise LabelError("A text file is only printed on a label printer if it holds printer commands.")
+                return jsonify(native=True)
+            if ext in OFFICE_TYPES:
+                path, ext, s = to_pdf(path, tmp), "pdf", upright(s)
+            pages = label_pages(path, ext, s, w, h, dpi, tmp)
+        buf = io.BytesIO()
+        pages[0].crop((0, 0, w, h)).save(buf, "PNG")
+        buf.seek(0)
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error=str(exc)), 500
+    resp = send_file(buf, mimetype="image/png")
+    resp.headers["X-Label-Pages"] = str(len(pages))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/label/test", methods=["POST"])
+def api_label_test():
+    try:
+        name, info, s, language, dpi, w, h = label_target(request.form)
+        if Image is None:
+            raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
+        data = label_job(language, [test_page(info, s, w, h, dpi, language)], w, h, s, 1)
+        job_id = send_label_data(name, data, "Test label")
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error=str(exc)), 500
+    remember_settings(name, s)
+    return jsonify(ok=True, job=job_id)
+
+
+@app.route("/api/label/calibrate", methods=["POST"])
+def api_label_calibrate():
+    try:
+        name, info, s, language, dpi, w, h = label_target(request.form)
+        job_id = send_label_data(name, calibrate_job(language, s), "Calibrate labels")
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error=str(exc)), 500
+    remember_settings(name, s)
+    return jsonify(ok=True, job=job_id)
 
 
 # ------------------------------------------------------------------ scanning
@@ -1294,8 +2136,10 @@ def index():
 @app.route("/api/status")
 def api_status():
     printers, default = get_printers()
+    labels, saved = read_json(LABELS_FILE), read_json(LABEL_SETTINGS_FILE)
     plist = [{"name": name, "info": p["info"], "state": p["state"], "detail": p["detail"],
-              "default": name == default, **printer_details(name)} for name, p in printers.items()]
+              "default": name == default, **printer_details(name),
+              "label": label_info(labels.get(name), saved.get(name))} for name, p in printers.items()]
     plist.sort(key=lambda p: (not p["default"], p["info"].lower()))  # default first, then by name
     active = active_job_ids() if printers else set()
     jobs = [{**j, "printer_info": printers[j["printer"]]["info"] if j["printer"] in printers else j["printer"],
@@ -1310,8 +2154,8 @@ def api_status():
                       "modes": [[m, MODE_LABELS[m]] for m in ((s["options"] or {}).get("modes") or [])],
                       "dpis": (s["options"] or {}).get("dpis") or []} for s in scanners["list"]],
     }
-    return jsonify(printers=plist, jobs=jobs, types=sorted(ALLOWED_TYPES), office=bool(SOFFICE),
-                   max_mb=MAX_UPLOAD_MB, scan=scan, host=socket.gethostname())
+    return jsonify(printers=plist, jobs=jobs, types=sorted(ALLOWED_TYPES), label_types=sorted(LABEL_TYPES),
+                   office=bool(SOFFICE), max_mb=MAX_UPLOAD_MB, scan=scan, host=socket.gethostname())
 
 
 @app.route("/api/print", methods=["POST"])
@@ -1322,11 +2166,13 @@ def api_print():
     name = request.form.get("printer") or default or next(iter(printers))
     if name not in printers:
         return jsonify(error="That printer is not available any more. Reload the page."), 400
-    details = printer_details(name)
 
     uploads = [f for f in request.files.getlist("files") if f.filename]
     if not uploads:
         return jsonify(error="Choose a file first."), 400
+    if isinstance(read_json(LABELS_FILE).get(name), dict):
+        return print_labels({**request.form.to_dict(), "printer": name}, uploads)
+    details = printer_details(name)
 
     try:
         copies = max(1, min(99, int(request.form.get("copies", "1"))))
@@ -1636,6 +2482,37 @@ __APP_PY__
   .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 20px; }
   .actions .btn-primary { min-width: 150px; }
 
+  /* label printers */
+  .tag.is-label { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
+  .label-panel { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start;
+                 margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
+  .label-preview { display: grid; gap: 10px; justify-items: center; }
+  .label-sheet { --ar: .667; position: relative; display: grid; place-items: center; overflow: hidden;
+                 width: min(100%, calc(300px * var(--ar))); aspect-ratio: var(--ar); background: #fff; color: #64748b;
+                 border: 1px solid var(--line-2); border-radius: 3px;
+                 box-shadow: var(--shadow), 0 8px 20px rgba(15, 23, 42, .10); }
+  .label-sheet img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+  .label-sheet.is-busy img { opacity: .45; }
+  .label-sheet-text { padding: 12px; text-align: center; font-size: 12.5px; line-height: 1.45; }
+  .label-caption { margin: 0; font-size: 12.5px; color: var(--muted); text-align: center; }
+  .label-options > .fields:first-child { margin-top: 0; }
+  .field-size { width: 190px; }
+  .field-custom { width: 190px; }
+  .field-media { width: 220px; }
+  .field-dark, .field-rotate { width: 170px; }
+  .field-gap { width: 110px; }
+  .pair { display: flex; align-items: center; gap: 8px; color: var(--muted); }
+  .toggles { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 16px; }
+  .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text-2); cursor: pointer; }
+  .toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
+  .advanced { margin-top: 16px; }
+  .advanced summary { cursor: pointer; width: max-content; font-size: 13px; font-weight: 600; color: var(--text-2); border-radius: 6px; }
+  .advanced summary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+  .advanced .fields { margin-top: 12px; }
+  .label-hint { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; background: var(--surface-2); color: var(--text-2); }
+  .label-hint.is-warn { background: var(--warn-soft); color: var(--warn-text); }
+  .label-hint[hidden] { display: none; }
+
   /* feedback */
   .progress { height: 6px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
   .progress-bar { width: 0; height: 100%; background: var(--accent); transition: width .2s; }
@@ -1688,6 +2565,9 @@ __APP_PY__
     .card { padding: 16px; }
     .field-copies, .field-pages { width: calc(50% - 7px); }
     .field-color, .field-sides, .field-scan { width: 100%; }
+    .label-panel { grid-template-columns: minmax(0, 1fr); }
+    .field-size, .field-custom, .field-media, .field-dark, .field-rotate { width: 100%; }
+    .field-dark, .field-rotate { width: calc(50% - 7px); }
     .segmented { display: grid; }
     .actions .btn-primary { flex: 1; }
   }
@@ -1701,6 +2581,7 @@ __APP_PY__
   <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></symbol>
+  <symbol id="i-label" viewBox="0 0 24 24"><path d="M3 3h8.5L21 12.5 12.5 21 3 11.5z"/><circle cx="7.5" cy="7.5" r="1.3"/></symbol>
   <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M7 12h10"/></symbol>
 </svg>
 
@@ -1745,7 +2626,7 @@ __APP_PY__
       <div class="fields">
         <label class="field field-copies"><span class="field-label">Copies</span>
           <input id="copies" type="number" min="1" max="99" value="1" inputmode="numeric"></label>
-        <label class="field field-pages"><span class="field-label">Pages</span>
+        <label class="field field-pages" id="pages-field"><span class="field-label">Pages</span>
           <input id="pages" type="text" placeholder="All, or e.g. 1-3, 5" autocomplete="off"></label>
         <div class="field field-color" id="color-field" hidden>
           <span class="field-label" id="color-label">Color</span>
@@ -1762,9 +2643,63 @@ __APP_PY__
           </select></label>
       </div>
 
+      <div class="label-panel" id="label-panel" hidden>
+        <div class="label-preview">
+          <div class="label-sheet" id="label-sheet">
+            <img id="label-img" alt="Preview of the label as it will print" hidden>
+            <span class="label-sheet-text" id="label-sheet-text"></span>
+          </div>
+          <p class="label-caption" id="label-caption"></p>
+        </div>
+        <div class="label-options">
+          <div class="fields">
+            <label class="field field-size"><span class="field-label">Label size</span><select id="lb-size"></select></label>
+            <div class="field field-custom" id="lb-custom" hidden>
+              <span class="field-label" id="lb-custom-label">Width × height (mm)</span>
+              <span class="pair" role="group" aria-labelledby="lb-custom-label">
+                <input id="lb-w" type="number" min="10" max="220" step="0.1" inputmode="decimal" aria-label="Label width in millimetres">×
+                <input id="lb-h" type="number" min="5" max="600" step="0.1" inputmode="decimal" aria-label="Label height in millimetres"></span>
+            </div>
+            <label class="field field-media"><span class="field-label">Label stock</span>
+              <select id="lb-media">
+                <option value="gap">Gaps between labels</option>
+                <option value="mark">Black mark on back</option>
+                <option value="continuous">Continuous roll</option>
+              </select></label>
+            <label class="field field-dark"><span class="field-label">Darkness</span><select id="lb-dark"></select></label>
+            <label class="field field-rotate"><span class="field-label">Rotate</span>
+              <select id="lb-rotate">
+                <option value="auto">Automatic</option>
+                <option value="0">Not rotated</option>
+                <option value="90">90° clockwise</option>
+                <option value="180">180° (upside down)</option>
+                <option value="270">90° counter-clockwise</option>
+              </select></label>
+          </div>
+          <div class="toggles">
+            <label class="toggle"><input type="checkbox" id="lb-trim"><span>Cut off blank margins</span></label>
+            <label class="toggle"><input type="checkbox" id="lb-dither"><span>Photo mode (shades as dots)</span></label>
+          </div>
+          <details class="advanced">
+            <summary>Advanced</summary>
+            <div class="fields">
+              <label class="field"><span class="field-label">Printer language</span><select id="lb-lang"></select></label>
+              <label class="field"><span class="field-label">Resolution</span><select id="lb-dpi"></select></label>
+              <label class="field field-gap" id="lb-gap-field"><span class="field-label">Gap (mm)</span>
+                <input id="lb-gap" type="number" min="0.5" max="25" step="0.5" inputmode="decimal"></label>
+            </div>
+          </details>
+          <p class="label-hint" id="label-hint" role="status" hidden></p>
+        </div>
+      </div>
+
       <div class="actions">
         <button class="btn btn-primary" id="print" disabled>
           <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span id="print-label">Print</span></button>
+        <button class="btn btn-secondary" id="print-test" type="button" hidden
+                title="Prints a label with its edges, a TOP marker and the size, to check the printer">Print test label</button>
+        <button class="btn btn-secondary" id="calibrate" type="button" hidden
+                title="The printer feeds a few labels to measure them. Do this after loading a new roll">Calibrate</button>
       </div>
       <div class="progress" id="bar-wrap" hidden><div class="progress-bar" id="bar"></div></div>
       <div class="notice" id="msg" role="status" aria-live="polite" hidden></div>
@@ -1834,6 +2769,8 @@ let printersSig = "", jobsSig = "", shareSig = "";
 let chosen = [];
 let uploading = false;
 let maxMb = 100;
+let fileTypes = {paper: [], label: [], office: false};
+let labelFor = null, previewTimer = 0, previewSeq = 0, previewFile = null, previewUrl = "";
 let scheme = store.get("scheme") === "http" ? "http" : "ipp";
 
 const current = () => printers.find(p => p.name === selected) || null;
@@ -1847,14 +2784,18 @@ function setNotice(el, text, kind) {
 // ---------------------------------------------------------------- printers
 function printerCard(p) {
   const [label, cls] = STATES[p.state] || STATES.stopped;
+  const l = p.label;
+  const kind = l
+    ? `<span class="tag is-label">Label printer</span><span class="tag">${l.dpi} dpi${l.language_name ? " · " + esc(l.language_name) : ""}</span>`
+    : `<span class="tag"><span class="swatch${p.color ? "" : " mono"}"></span>${p.color ? "Color" : "Black &amp; white"}</span>` +
+      (p.duplex ? '<span class="tag">Two-sided</span>' : "");
   return `<label class="printer ${cls}" data-name="${esc(p.name)}">
     <input type="radio" name="printer" value="${esc(p.name)}">
-    <span class="printer-icon">${icon("printer")}</span>
+    <span class="printer-icon">${icon(l ? "label" : "printer")}</span>
     <span class="printer-body">
       <span class="printer-name" title="${esc(p.info)}">${esc(p.info)}</span>
       <span class="printer-tags">
-        <span class="tag"><span class="swatch${p.color ? "" : " mono"}"></span>${p.color ? "Color" : "Black &amp; white"}</span>
-        ${p.duplex ? '<span class="tag">Two-sided</span>' : ""}
+        ${kind}
         ${p.default ? '<span class="tag">Default</span>' : ""}
       </span>
       <span class="printer-status"><span class="dot"></span>${label}</span>
@@ -1887,13 +2828,27 @@ function showSelection() {
     el.querySelector("input").checked = on;
   });
   const p = current();
+  const lbl = !!(p && p.label);
   $("print-target").innerHTML = p ? `to <strong>${esc(p.info)}</strong>` : "";
-  // only the options the selected printer's driver offers
-  $("color-field").hidden = !(p && p.color);
-  $("sides-field").hidden = !(p && p.duplex);
-  if (!(p && p.color)) setColor("color");
-  if (!(p && p.duplex)) $("sides").value = "one";
+  // only the options the selected printer's driver offers; label printers have their own
+  $("pages-field").hidden = lbl;
+  $("color-field").hidden = lbl || !(p && p.color);
+  $("sides-field").hidden = lbl || !(p && p.duplex);
+  if (lbl || !(p && p.color)) setColor("color");
+  if (lbl || !(p && p.duplex)) $("sides").value = "one";
+  $("label-panel").hidden = !lbl;
+  $("print-test").hidden = !lbl;
+  $("calibrate").hidden = !(lbl && p.label.calibrate);
+  if (lbl) showLabel(p); else labelFor = null;
+  updateTypes();
   renderFiles();
+}
+
+function updateTypes() {
+  const p = current(), lbl = !!(p && p.label);
+  $("types").textContent = (lbl ? "PDF, images, printer command files (ZPL, TSPL, EPL)" : "PDF, images, text") +
+    (fileTypes.office ? ", Word, Excel, PowerPoint" : "") + " · up to " + maxMb + " MB";
+  $("picker").accept = (lbl ? fileTypes.label : fileTypes.paper).map(t => "." + t).join(",");
 }
 
 $("printers").addEventListener("change", e => {
@@ -1919,7 +2874,9 @@ function renderFiles() {
     `<span class="file-size">${fmtSize(f.size)}</span>` +
     `<button class="icon-btn" data-i="${i}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></li>`).join("");
   $("print").disabled = uploading || !chosen.length || !current();
+  $("print-test").disabled = $("calibrate").disabled = uploading;
   $("print-label").textContent = uploading ? "Sending…" : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
+  if (labelFor && (chosen[0] || null) !== previewFile) schedulePreview();  // the preview follows the first file
 }
 
 function addFiles(list) { chosen.push(...list); setNotice($("msg"), ""); renderFiles(); }
@@ -1942,9 +2899,13 @@ $("print").onclick = () => {
   chosen.forEach(f => form.append("files", f));
   form.append("printer", p.name);
   form.append("copies", $("copies").value || "1");
-  form.append("pages", $("pages").value);
-  if (p.duplex) form.append("sides", $("sides").value);
-  if (p.color) form.append("color", colorChoice());
+  if (p.label) {
+    addLabelFields(form);
+  } else {
+    form.append("pages", $("pages").value);
+    if (p.duplex) form.append("sides", $("sides").value);
+    if (p.color) form.append("color", colorChoice());
+  }
 
   const xhr = new XMLHttpRequest();
   xhr.open("POST", "/api/print");
@@ -1961,7 +2922,10 @@ $("print").onclick = () => {
       const failed = data.results.filter(r => !r.ok);
       const sent = data.results.length - failed.length;
       const lines = [];
-      if (sent) lines.push(`Sent ${sent === 1 ? "1 file" : sent + " files"} to ${p.info}.`);
+      const labels = data.results.filter(r => r.ok).reduce((n, r) => n + (r.labels || 1), 0);
+      const copies = +($("copies").value || 1);
+      if (sent && p.label) lines.push(`Sent ${labels === 1 ? "1 label" : labels + " labels"}${copies > 1 ? ` × ${copies} copies` : ""} to ${p.info}.`);
+      else if (sent) lines.push(`Sent ${sent === 1 ? "1 file" : sent + " files"} to ${p.info}.`);
       failed.forEach(r => lines.push(`${r.name}: ${r.error}`));
       setNotice($("msg"), lines.join("\n"), failed.length ? "bad" : "ok");
       const bad = new Set(failed.map(r => r.name));  // keep only failed files, to retry them
@@ -1977,6 +2941,155 @@ $("print").onclick = () => {
   renderFiles();
   xhr.send(form);
 };
+
+// ---------------------------------------------------------------- label printers
+const LABEL_SIZES = [["100x150", "100 × 150 mm"], ["101.6x152.4", "4 × 6 inch"], ["100x100", "100 × 100 mm"],
+  ["100x50", "100 × 50 mm"], ["75x50", "75 × 50 mm"], ["60x40", "60 × 40 mm"], ["50x30", "50 × 30 mm"],
+  ["50x25", "50 × 25 mm"], ["40x30", "40 × 30 mm"], ["custom", "Other size…"]];
+const DARKNESS = [["", "Printer's setting"], ["3", "Lightest"], ["6", "Light"], ["8", "Normal"], ["10", "Dark"],
+  ["13", "Darker"], ["15", "Darkest"]];
+fillSelect($("lb-size"), LABEL_SIZES);
+
+function loadLabelControls(l) {  // show what is remembered for this printer
+  const s = l.settings;
+  const key = `${+s.width_mm}x${+s.height_mm}`;
+  $("lb-size").value = LABEL_SIZES.some(([v]) => v === key) ? key : "custom";
+  $("lb-w").value = s.width_mm;
+  $("lb-h").value = s.height_mm;
+  $("lb-media").value = s.media;
+  $("lb-gap").value = s.gap_mm;
+  const dark = s.darkness === null || s.darkness === undefined ? "" : String(s.darkness);
+  fillSelect($("lb-dark"), DARKNESS.some(([v]) => v === dark) ? DARKNESS : [...DARKNESS, [dark, "Level " + dark]], dark);
+  $("lb-dark").value = dark;
+  $("lb-rotate").value = String(s.rotate);
+  $("lb-trim").checked = !!s.trim;
+  $("lb-dither").checked = !!s.dither;
+  fillSelect($("lb-lang"), [["", l.detected_name ? "Detected: " + l.detected_name : "Not detected"],
+                            ["tspl", "TSPL (TSC and others)"], ["zpl", "ZPL (Zebra and others)"], ["epl", "EPL (older Zebra)"]]);
+  $("lb-lang").value = s.language;
+  fillSelect($("lb-dpi"), [["0", l.detected_dpi ? "Detected: " + l.detected_dpi + " dpi" : "Default: 203 dpi"],
+                           ["203", "203 dpi"], ["300", "300 dpi"], ["600", "600 dpi"]]);
+  $("lb-dpi").value = String(s.dpi);
+}
+
+function labelFields() {
+  const size = $("lb-size").value;
+  const [w, h] = size === "custom" ? [$("lb-w").value, $("lb-h").value] : size.split("x");
+  return {width_mm: w, height_mm: h, media: $("lb-media").value, gap_mm: $("lb-gap").value, darkness: $("lb-dark").value,
+          rotate: $("lb-rotate").value, trim: $("lb-trim").checked ? "1" : "0", dither: $("lb-dither").checked ? "1" : "0",
+          language: $("lb-lang").value, dpi: $("lb-dpi").value};
+}
+const addLabelFields = form => Object.entries(labelFields()).forEach(([k, v]) => form.append(k, v));
+const mmText = n => String(Math.round(n * 100) / 100);
+
+function showLabel(p) {
+  if (labelFor !== p.name) {
+    labelFor = p.name;
+    loadLabelControls(p.label);
+    previewFile = undefined;  // a new printer: draw the preview again
+    schedulePreview();
+  }
+  syncLabel(p);
+}
+
+function syncLabel(p) {  // what depends on the current choices: the custom size, the gap, the preview's shape, warnings
+  const f = labelFields(), l = p.label;
+  $("lb-custom").hidden = $("lb-size").value !== "custom";
+  $("lb-gap-field").hidden = f.media !== "gap";
+  const w = +f.width_mm, h = +f.height_mm;
+  if (w > 0 && h > 0) $("label-sheet").style.setProperty("--ar", (w / h).toFixed(4));
+  const dpi = +f.dpi || l.detected_dpi || 203;
+  if (!$("label-img").src || $("label-img").hidden) $("label-caption").textContent = w > 0 && h > 0 ? `${mmText(w)} × ${mmText(h)} mm · ${dpi} dpi` : "";
+  const language = f.language || l.detected;
+  let hint = "";
+  if (!l.ready) hint = "Printing PDFs and images on a label printer needs the python3-pil and ghostscript packages. Run the installer again.";
+  else if (!["tspl", "zpl", "epl"].includes(language)) hint = "This printer's command language is not known, so only files that already hold printer commands (.zpl, .tspl, .epl, .prn) can be sent. If it understands TSPL, ZPL or EPL, choose it under Advanced.";
+  else if (l.head_mm && w > l.head_mm + 0.5) hint = `This printer prints up to ${mmText(l.head_mm)} mm wide, so the edge of a ${mmText(w)} mm label would be cut off.`;
+  $("label-hint").textContent = hint;
+  $("label-hint").hidden = !hint;
+  $("label-hint").classList.toggle("is-warn", !!hint);
+}
+
+function onLabelChange(e) {
+  const p = current();
+  if (!(p && p.label)) return;
+  if (e.target.id === "lb-size" && e.target.value !== "custom") {  // keep the custom fields in step, so "Other size…" starts from here
+    const [w, h] = e.target.value.split("x");
+    $("lb-w").value = w;
+    $("lb-h").value = h;
+  }
+  syncLabel(p);
+  previewFile = undefined;
+  schedulePreview();
+}
+$("label-panel").addEventListener("change", onLabelChange);
+$("label-panel").addEventListener("input", e => { if (e.target.type === "number") onLabelChange(e); });
+
+function schedulePreview() {
+  clearTimeout(previewTimer);
+  previewTimer = setTimeout(refreshPreview, 350);
+}
+
+function showSheet(url, text, caption) {
+  const img = $("label-img");
+  if (previewUrl && previewUrl !== url) URL.revokeObjectURL(previewUrl);
+  previewUrl = url;
+  if (url) img.src = url; else img.removeAttribute("src");
+  img.hidden = !url;
+  $("label-sheet-text").textContent = text || "";
+  $("label-sheet").classList.remove("is-busy");
+  if (caption !== undefined) $("label-caption").textContent = caption;
+}
+
+async function refreshPreview() {
+  const p = current();
+  if (!(p && p.label)) return;
+  const file = chosen[0] || null;
+  previewFile = file;
+  const seq = ++previewSeq;
+  if (!file) { showSheet("", "Choose a file to see here how it will print"); syncLabel(p); return; }
+  const form = new FormData();
+  form.append("printer", p.name);
+  form.append("file", file);
+  addLabelFields(form);
+  $("label-sheet").classList.add("is-busy");
+  let r, blob = null, data = {};
+  try {
+    r = await fetch("/api/label/preview", {method: "POST", body: form});
+    if ((r.headers.get("Content-Type") || "").startsWith("image/")) blob = await r.blob();
+    else data = await r.json().catch(() => ({}));
+  } catch (_) {
+    data = {error: "Could not reach the print server."};
+  }
+  if (seq !== previewSeq) return;  // something newer was asked for meanwhile
+  if (blob) {
+    const pages = +(r.headers.get("X-Label-Pages") || 1);
+    const f = labelFields(), w = +f.width_mm, h = +f.height_mm;
+    showSheet(URL.createObjectURL(blob), "", `${mmText(w)} × ${mmText(h)} mm · black is printed` + (pages > 1 ? ` · label 1 of ${pages}` : ""));
+  } else if (data.native) {
+    showSheet("", "This file already holds printer commands, so it is sent as it is. There is no preview.", "");
+  } else {
+    showSheet("", data.error || "No preview available.", "");
+  }
+}
+
+async function labelAction(url, busy, done) {
+  const p = current();
+  if (!(p && p.label)) return;
+  const form = new FormData();
+  form.append("printer", p.name);
+  addLabelFields(form);
+  setNotice($("msg"), busy);
+  let data;
+  try { data = await (await fetch(url, {method: "POST", body: form})).json(); }
+  catch (_) { data = {error: "Could not reach the print server."}; }
+  setNotice($("msg"), data.ok ? done.replace("{printer}", p.info) : data.error || "That did not work.", data.ok ? "ok" : "bad");
+  refresh();
+}
+$("print-test").onclick = () => labelAction("/api/label/test", "Sending a test label…",
+  "Test label sent to {printer}. If it comes out upside down, set Rotate to 180°.");
+$("calibrate").onclick = () => labelAction("/api/label/calibrate", "Starting calibration…",
+  "Calibrating {printer}: it feeds a few labels to measure them. Wait until it stops, then print.");
 
 // ---------------------------------------------------------------- jobs
 function renderJobs(jobs) {
@@ -2164,8 +3277,7 @@ async function refresh() {
     document.title = "Print Server · " + s.host;
   }
   maxMb = s.max_mb;
-  $("types").textContent = "PDF, images, text" + (s.office ? ", Word, Excel, PowerPoint" : "") + " · up to " + s.max_mb + " MB";
-  $("picker").accept = s.types.map(t => "." + t).join(",");
+  fileTypes = {paper: s.types, label: s.label_types || s.types, office: s.office};
   renderPrinters(s.printers);
   renderJobs(s.jobs);
   renderShare();
