@@ -1,7 +1,8 @@
 # USB Wi-Fi Print Server
 
 Turn USB printers into network printers with a Raspberry Pi. Plug the printers into the Pi
-(one or several) and run **one script**. Afterwards, anyone on the same Wi-Fi can
+(one or several) and run **one script**. A printer you plug in later is **detected and set up by
+itself**. Afterwards, anyone on the same Wi-Fi can
 
 - **print from a web page**: open the Pi's address, pick a printer, upload a file, press Print, or
 - **print normally** from Windows, Mac, Linux, iPhone or Android, because every printer is
@@ -51,9 +52,15 @@ and starts the web page as a service that comes back after every reboot. The fir
 downloads a lot of driver packages, so it takes a few minutes on a Pi. At the end it prints
 the addresses to use.
 
-**Adding a printer later:** plug it in, switch it on and run the script again. Re-running is
-safe: printers that are already set up are left exactly as they are (their addresses do not
-change), and only new ones are added.
+**Adding a printer later:** plug it in and switch it on, that is all. The Pi notices it, sets it up with
+its driver and shares it (**auto detect**). The web page shows how that goes: "Setting up ...", then
+"... is ready". That usually takes a minute or two (some printers need a while after they are switched on before
+they answer), and longer if the driver has to be downloaded first, which needs the internet. To turn auto detect
+off, run the script with `--no-auto-detect`.
+
+**Updating, or running it again:** use the same command. That is safe: printers that are already set up are
+left exactly as they are (their addresses do not change), and only new ones are added. The web page keeps
+running meanwhile. The installer keeps a copy of itself, `/opt/usb-wifi-print/install.sh`, for auto detect.
 
 | Option | What it does |
 | --- | --- |
@@ -61,7 +68,8 @@ change), and only new ones are added.
 | `--office` | Also install LibreOffice so Word / Excel / PowerPoint files can be printed. Large download, and conversions are slow on a Pi. |
 | `--reset-printer` | Remove the setup of every USB printer and set up the ones connected now again (e.g. after replacing a printer). Printers that are not connected at that moment are removed. |
 | `--label-printer L` | Treat a USB printer that nothing else could set up as a label printer that speaks language `L`: `tspl` (TSC and many others), `zpl` (Zebra) or `epl` (older Zebra / Eltron). Only needed for a label printer the installer does not recognise by itself (see *Label printers*). |
-| `--diagnose` | Install nothing and change nothing: print what the Pi sees (USB devices, what CUPS lists, set-up printers, drivers, scanners, recent kernel messages) and, for each printer, where it gets stuck. Serial numbers are hidden and the text has no passwords, so it is safe to paste when asking for help. |
+| `--no-auto-detect` | Do not set up printers by themselves when they are plugged in later (also turns it off if an earlier run turned it on). |
+| `--diagnose` | Install nothing and change nothing: print what the Pi sees (USB devices, whether each printer answers, what CUPS finds, set-up printers, drivers, auto detect, scanners, recent kernel messages) and, for each printer, where it gets stuck. Serial numbers are hidden and the text has no passwords, so it is safe to paste when asking for help. |
 | `--yes` | Do not ask for confirmation before installing. |
 
 ## Print from the web page
@@ -263,10 +271,16 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   allows to open supported USB scanners (a udev rule, `70-usb-wifi-print-scanner.rules`, gives HP
   all-in-ones that group too). Scanned pages are kept for 2 hours in the service's
   private temporary folder, then deleted.
-- Finding printers: the installer asks CUPS which USB printers it can reach and, separately, which
-  USB printers the kernel sees (`/sys/bus/usb/devices`). While the kernel sees a printer that CUPS does
-  not list yet, it waits up to a minute (some printers take a while to answer after they are switched on),
-  and then names the printer that the kernel sees but CUPS never listed.
+- Finding printers: CUPS can search for USB printers, but it opens them one after the other and gives up after
+  15 seconds, so one printer that hangs hides all the others. The installer therefore takes the list of
+  connected printers from the kernel (`/sys/bus/usb/devices`) and asks all of them at the same time who they
+  are. A printer that does not answer yet gets up to a minute, or three with auto detect (some take a while after
+  they are switched on).
+- Auto detect: a udev rule, `71-usb-wifi-print-hotplug.rules`, starts the service
+  `usb-wifi-print-hotplug@<port>` whenever a USB printer is plugged in or switched on, and once for each connected
+  printer when the Pi starts. The service runs the installer's copy in `/opt/usb-wifi-print` with `--hotplug`: it
+  sets up printers that have no queue yet, exactly as the installer does, and ends at once if there are none. Its
+  messages: `journalctl -u "usb-wifi-print-hotplug@*"`.
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
 ## Security
@@ -284,6 +298,10 @@ scanned them knows, and they are deleted after 2 hours.
 That is fine on a home or office network you trust. Do not forward these ports to the
 internet. To switch off direct printing and keep only the web page:
 `sudo cupsctl --no-share-printers`.
+
+Auto detect sets up and shares any USB printer that somebody plugs into the Pi, and may download its driver
+(from your distribution, or Canon's own, which is checked against a pinned checksum). If people you do not trust
+can reach the Pi itself, turn it off with `--no-auto-detect`.
 
 ## Troubleshooting
 
@@ -334,33 +352,31 @@ on a fresh Ubuntu that is usually its automatic updates, which can take a long w
 The installer waits for it (up to an hour) and then carries on. To see what it is:
 `ps aux | grep -E 'apt|dpkg|unattended'`. Do not switch the Pi off meanwhile.
 
-**A printer is missing from the page** (for example the HP Ink Tank 310). The installer only looks for
-printers when it runs: plug the printer in, **switch it on** (an HP can take up to a minute before it
-answers), and run `sudo bash install.sh` again. It adds printers that are not set up yet. If it still does
-not appear, ask the Pi what it sees; this changes nothing:
+**A printer is missing from the page** (for example the HP Ink Tank 310). Plug it in and **switch it on**; it
+should appear within a minute or two (see *Adding a printer later*). If the page says why it could not be set
+up, start there. If nothing happens, ask the Pi what it sees; this changes nothing:
 
 ```bash
-sudo bash install.sh --diagnose
+sudo bash /opt/usb-wifi-print/install.sh --diagnose
 ```
 
-The last part of the report ("In short") says, for each printer, whether the kernel sees it, whether CUPS
-lists it and whether it is set up. The usual reasons and what to do:
+The last part of the report ("In short") says, for each printer, whether it is connected, whether it answers
+and whether it is set up. The usual reasons and what to do:
 
-- *The kernel sees it but CUPS does not list it* (the installer prints a warning that names the printer).
-  Switch the printer off, wait 10 seconds, switch it on, wait until its lights stop blinking and run the
-  installer again. Plug it straight into the Pi (not through a hub) with a short cable, or try another USB
+- *It is plugged in but does not answer.* Switch the printer off, wait 10 seconds, switch it on and wait until its
+  lights stop blinking. Plug it straight into the Pi (not through a hub) with a short cable, or try another USB
   port. A weak power supply for the Pi can also make USB devices drop out.
-- *The kernel does not see it either* (it is not in the "USB devices the kernel sees" list). That is the
-  cable, the USB port or the printer: try another cable and port, and check the printer is on.
-- *CUPS lists it but it is not set up.* Run the installer again and read what it says for that printer
+- *It is not in the "USB devices the kernel sees" list.* That is the cable, the USB port or the printer: try
+  another cable and port, and check the printer is on.
+- *It is connected but not set up.* Run the installer again and read what it says for that printer
   (for example "No driver found").
 
-The same two checks by hand:
-
-```bash
-lsusb                              # is the printer listed at all?
-lpinfo -v --include-schemes usb    # does CUPS see it?
-```
+**A printer that is set up "does not answer", or jobs start half a minute late.** A printer can stop answering
+on USB although it looks fine. It cannot print then, and because CUPS asks the USB printers one after the other,
+jobs for the *other* printers have to wait for it as well. (Installer versions before 2026-12-22.1 found no
+printer at all in that state.) Switch that printer off at its power switch, wait 10 seconds and switch it on again.
+If that does not help or it keeps happening, try another USB cable and another USB port, and unplug it while you do
+not need it.
 
 **"No driver found for ...".** The installer only picks a driver that matches your exact
 model (a wrong driver prints garbage). Search for yours with
@@ -368,7 +384,8 @@ model (a wrong driver prints garbage). Search for yours with
 name for it, e.g. `My_Printer`):
 
 ```bash
-sudo lpadmin -p My_Printer -E -v "<usb:// URI from lpinfo -v>" -m "<driver from lpinfo -m>" \
+sudo lpinfo --timeout 28 --include-schemes usb -v    # its address
+sudo lpadmin -p My_Printer -E -v "<usb:// address from above>" -m "<driver from lpinfo -m>" \
      -D "<name to show>" -o printer-is-shared=true
 ```
 
@@ -431,7 +448,7 @@ does not, the web app is not allowed to open it: unplug the USB cable, plug it b
 re-run `sudo bash install.sh`. For an HP printer, the scanner driver `libsane-hpaio` and HP's
 model table `hplip-data` must be installed (`dpkg -l libsane-hpaio hplip-data`); the installer adds
 them when it sees an HP printer, so run it again with the printer plugged in and switched on.
-`sudo bash install.sh --diagnose` shows the scanner part of the picture, too.
+`sudo bash /opt/usb-wifi-print/install.sh --diagnose` shows the scanner part of the picture, too.
 
 **A job "disappears" without printing.** The printer's last error is shown on its card on the
 web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
@@ -442,9 +459,12 @@ web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
 ## Uninstall
 
 ```bash
+sudo rm -f /etc/udev/rules.d/71-usb-wifi-print-hotplug.rules /etc/udev/rules.d/70-usb-wifi-print-scanner.rules
+sudo udevadm control --reload-rules
 sudo systemctl disable --now usb-wifi-print
-sudo rm -rf /etc/systemd/system/usb-wifi-print.service /opt/usb-wifi-print /var/lib/usb-wifi-print
-sudo rm -f /etc/udev/rules.d/70-usb-wifi-print-scanner.rules
+sudo rm -rf /etc/systemd/system/usb-wifi-print.service /etc/systemd/system/usb-wifi-print-hotplug@.service
+sudo rm -rf /opt/usb-wifi-print /var/lib/usb-wifi-print
+sudo systemctl daemon-reload
 sudo userdel usbprint
 lpstat -v                      # lists the printers; remove each with:  sudo lpadmin -x <name>
 sudo cupsctl --no-share-printers

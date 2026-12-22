@@ -2,7 +2,8 @@
 #
 # USB Wi-Fi Print Server - single-file installer for Raspberry Pi OS / Debian / Ubuntu.
 #
-#   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--label-printer tspl|zpl|epl] [--yes]
+#   sudo bash install.sh [--office] [--port 9080] [--reset-printer] [--label-printer tspl|zpl|epl]
+#                        [--no-auto-detect] [--yes]
 #   sudo bash install.sh --diagnose        (changes nothing: shows what this machine sees of its printers)
 #
 # or straight from GitHub (it asks before changing anything):
@@ -19,18 +20,38 @@
 #      print to them directly (IPP / AirPrint)
 #   4. installs a web page as a service that starts on boot: pick a printer and upload a file
 #      to print it, or scan pages (from a printer that can scan) and save them as JPG or PDF
+#   5. turns on auto detect: a USB printer that is plugged in or switched on later is set up by itself
 #
-# Safe to re-run: it updates the app and only sets up printers that are not set up yet, so
-# to add a printer, plug it in, switch it on and run this again.
+# Safe to re-run: it updates the app and only sets up printers that are not set up yet.
 
 set -euo pipefail
 
+# Piped in (curl ... | sudo bash), bash reads this script from the pipe while it runs. Put the rest of it in a
+# file and run that instead: then a download that was cut off changes nothing, and there is a file to start again
+# with sudo and to keep for auto detect.
+if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-print-installer.XXXXXXXX" 2>/dev/null); then
+  { printf '%s\n' '#!/usr/bin/env bash' \
+      '# USB Wi-Fi Print Server - installer, from https://github.com/JatinNirwann/dice-roll' 'set -euo pipefail'; cat; } >"$piped"
+  if [[ $(tail -n 1 "$piped") != *'main "$@"; fi' ]]; then
+    rm -f "$piped"
+    printf 'Error: the download was cut off, so nothing was changed. Please run the command again.\n' >&2
+    exit 1
+  fi
+  exec bash "$piped" "$@"
+fi
+
 APP=usb-wifi-print
-VERSION=2026-12-21.4
+VERSION=2026-12-22.1
+SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
+INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
 STATE_DIR=/var/lib/$APP
 SERVICE_USER=usbprint
 SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
+HOTPLUG_RULE=/etc/udev/rules.d/71-$APP-hotplug.rules    # auto detect: udev starts the service below when a printer is plugged in
+HOTPLUG_UNIT=/etc/systemd/system/$APP-hotplug@.service
+LOCK_FILE=/run/$APP.lock
+SETUP_STATUS=/run/$APP/setup.json  # printers being set up, or that could not be; read by the web app
 LABELS_FILE=$STATE_DIR/labels.json  # the label printers (queue -> language, resolution); read by the web app
 LABEL_SUPPORT_CHECKED=0
 PORT=9080
@@ -39,7 +60,17 @@ RESET_PRINTER=0
 LABEL_LANGUAGE=""  # --label-printer: the language of a label printer this script cannot recognise by itself
 ASSUME_YES=0
 DIAGNOSE=0
-USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}  # where the kernel lists the USB devices (a variable so tests can fake it)
+AUTO_DETECT=1
+HOTPLUG=0         # --hotplug: started by auto detect
+PACKAGES_READY=0  # with --hotplug: looked for an interrupted package install / refreshed the package lists
+PACKAGE_LISTS_NEW=0
+FOUND_PRINTERS="" # the USB printers connect_printers found (the lines of usb_printers), and how many there are
+CONNECTED=0
+SETUP_REASON=""   # why the last printer could not be set up, for the web page
+DRIVER_LIST=""    # see load_drivers
+# Where the kernel lists the USB devices, and the files to talk to them (variables so tests can fake them)
+USB_SYSFS=${USB_SYSFS:-/sys/bus/usb/devices}
+USB_DEVFS=${USB_DEVFS:-/dev/bus/usb}
 
 # Canon's own Linux driver (UFR II / UFRII LT), for Canon lasers no open-source driver supports,
 # such as the i-SENSYS / imageCLASS MF3010. Downloaded from Canon only when such a printer is
@@ -48,10 +79,22 @@ CANON_UFR2_URL=https://gdlp01.c-wss.com/gds/0/0100009240/42/linux-UFRII-drv-v640
 CANON_UFR2_SHA256=edaf67d18c98f7e6e06defa33d7f35bd80c7312be64dd21a7a676a65d769f964
 CANON_UFR2_PAGE=https://asia.canon/en/support/0100924010
 
-say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
+BOLD="" YELLOW="" RED="" OFF="" OFF_ERR=""  # colours only on a terminal, not in the system log
+if [[ -t 1 ]]; then BOLD=$'\033[1m' OFF=$'\033[0m'; fi
+if [[ -t 2 ]]; then YELLOW=$'\033[33m' RED=$'\033[31m' OFF_ERR=$'\033[0m'; fi
+say()  { printf '\n%s==> %s%s\n' "$BOLD" "$*" "$OFF"; }
 info() { printf '    %s\n' "$*"; }
-warn() { printf '\033[33m    ! %s\033[0m\n' "$*" >&2; }
-die()  { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }
+warn() { printf '%s    ! %s%s\n' "$YELLOW" "$*" "$OFF_ERR" >&2; }
+die()  { printf '%sError: %s%s\n' "$RED" "$*" "$OFF_ERR" >&2; exit 1; }
+
+# How to run this script again with the given options, for messages: the file it was started from, else the copy
+# the installer keeps, else straight from GitHub.
+rerun() {  # rerun [option...]
+  local src=${BASH_SOURCE[0]:-}
+  if [[ -f $src && $src != */usb-wifi-print-installer.* ]]; then printf 'sudo bash %s' "$src${*:+ $*}"
+  elif [[ -f $INSTALLER_COPY ]]; then printf 'sudo bash %s' "$INSTALLER_COPY${*:+ $*}"
+  else printf 'curl -fsSL %s | sudo bash%s' "$SCRIPT_URL" "${*:+ -s -- $*}"; fi
+}
 
 usage() {
   cat <<EOF
@@ -66,6 +109,8 @@ Usage: sudo bash install.sh [options]
                     that understands language L: tspl (TSC and most others), zpl (Zebra)
                     or epl (old Zebra / Eltron). TSC, Zebra and printers that report their
                     language are recognised without this.
+  --no-auto-detect  do not set up a USB printer by itself when it is plugged in later
+                    (or turn that off again)
   -y, --yes         do not ask for confirmation before installing
   --diagnose        change nothing: show what this machine sees of its USB printers and
                     scanners (for when one is not found); the text has no passwords
@@ -79,14 +124,8 @@ EOF
 install_packages() {
   say "Installing packages (CUPS, printer drivers, web server)  [installer $VERSION]"
   export DEBIAN_FRONTEND=noninteractive
-  wait_for_package_manager
-  # An earlier install that was cut off (closed SSH session, power loss, Ctrl-C) blocks every
-  # new one with "dpkg was interrupted". Finish it first; this does nothing if nothing is pending.
-  if ! dpkg --force-confdef --force-confold --configure -a; then
-    wait_for_package_manager  # the automatic updates may have started again just now
-    dpkg --force-confdef --force-confold --configure -a ||
-      die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
-  fi
+  finish_interrupted_install ||
+    die "could not finish an earlier, interrupted package install. Run 'sudo dpkg --configure -a' and check its errors."
   local added_updates=0
   if add_updates_suite; then added_updates=1; fi
   # A broken third-party repository (paywalled, expired key, offline) makes `apt-get update`
@@ -131,12 +170,41 @@ install_packages() {
   fi
 }
 
+# An earlier install that was cut off (closed SSH session, power loss, Ctrl-C) blocks every
+# new one with "dpkg was interrupted". Finish it first; this does nothing if nothing is pending.
+finish_interrupted_install() {
+  wait_for_package_manager
+  dpkg --force-confdef --force-confold --configure -a && return 0
+  wait_for_package_manager  # the automatic updates may have started again just now
+  dpkg --force-confdef --force-confold --configure -a
+}
+
 # apt-get install that never stops to ask a question: when an updated package ships a new
 # version of a config file you (or this script) changed, keep yours.
 apt_install() {
+  if (( HOTPLUG && ! PACKAGES_READY )); then  # the installer has done this already
+    PACKAGES_READY=1
+    wait_for_network || warn "There is no network connection, so nothing can be downloaded."
+    finish_interrupted_install || true
+  fi
   # DPkg::Lock::Timeout: if the automatic updates start meanwhile, wait for them instead of failing
-  apt-get install -y -o DPkg::Lock::Timeout=3600 \
-    -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@"
+  local cmd=(apt-get install -y -o DPkg::Lock::Timeout=3600
+             -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+  "${cmd[@]}" "$@" && return 0
+  (( HOTPLUG && ! PACKAGE_LISTS_NEW )) || return 1
+  PACKAGE_LISTS_NEW=1  # months after the installation the package lists can be too old to find the files
+  apt-get update || true
+  "${cmd[@]}" "$@"
+}
+
+wait_for_network() {  # when the Pi starts, its printers are found before the Wi-Fi is connected
+  local _
+  command -v ip >/dev/null || return 0
+  for _ in $(seq 1 60); do
+    [[ -n $(ip route show default 2>/dev/null; ip -6 route show default 2>/dev/null) ]] && return 0
+    sleep 2
+  done
+  return 1
 }
 
 # Ubuntu installs updates by itself in the background ("unattended-upgrades"), often soon after
@@ -170,6 +238,34 @@ wait_for_package_manager() {
     waited=$(( waited + 5 ))
   done
   if (( waited )); then info "It has finished. Continuing."; fi
+}
+
+# One setup at a time: the installer and auto detect would get in each other's way. The lock file says which process
+# is at work; one that has ended does not count. (flock only guards the moment of reading and writing it: held for
+# longer, it would pass to every program that is started meanwhile.)
+take_lock() {
+  local other waited=0
+  command -v flock >/dev/null || return 0
+  while :; do
+    other=$( (
+      flock 9
+      read -r other <"$LOCK_FILE" || true
+      if [[ -n $other && $(process_id "${other%% *}") == "$other" ]]; then echo "$other"
+      else process_id "$$" >"$LOCK_FILE"; fi
+    ) 9>>"$LOCK_FILE") || return 0
+    if [[ -z $other ]]; then return 0; fi
+    if (( waited == 0 )); then info "A printer is being set up right now (process ${other%% *}). Waiting for that to finish..."; fi
+    (( waited < 7200 )) || die "another setup (process ${other%% *}) has been running for two hours"
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
+}
+
+process_id() {  # process_id <pid>: its number and start time, which no later process has; nothing if it has ended
+  local stat pid=$1
+  { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || return 0
+  read -r -a stat <<<"${stat##*) }"  # without "<number> (<name>) "; the start time is field 22 of the whole line
+  printf '%s %s\n' "$pid" "${stat[19]}"
 }
 
 os_release_field() {  # os_release_field <NAME>: e.g. ID -> ubuntu, VERSION_CODENAME -> noble
@@ -384,10 +480,307 @@ wait_for_cups() {
   die "CUPS did not start (see its messages above; more with: systemctl status cups)"
 }
 
-# Prints "uri US device-id US make-and-model" (US = \x1f) for each USB printer CUPS can see.
-# Not tabs: `read` merges repeated tabs, which would shift an empty device-id.
-usb_devices() {
-  lpinfo -l -v --include-schemes usb 2>/dev/null | awk '
+# Which USB printers there are. CUPS can search for them too (see cups_usb_devices), but it opens them one after the
+# other and stops after 15 seconds, so one printer that hangs hides all that come after it. This asks the kernel what
+# is plugged in, and then all printers at the same time who they are; that works at any moment, also while one prints.
+# The address it gives a printer is the one CUPS' own USB backend uses for it.
+#
+# Prints one line per printer that is connected, fields separated by US (\x1f; not tabs, which `read` merges):
+#   bus path, USB id, "usb", "ipp" (IPP over USB) or "usb+ipp", whether it answered ("yes", "no", or "?" if it could
+#   not be asked), its CUPS queue if it has one, its address (empty: not known), its IEEE-1284 device id, its make and
+#   model, and a name for messages.
+usb_printers() {
+  command -v python3 >/dev/null || return 0
+  timeout 40 python3 -I - "$USB_SYSFS" "$USB_DEVFS" /usr/share/cups/usb \
+    "$(LC_ALL=C timeout 20 lpstat -v 2>/dev/null || true)" \
+    "$(LC_ALL=C timeout 20 lpstat -l -p 2>/dev/null || true)" <<'__USB_PRINTERS_PY__' || true
+import ctypes, errno, fcntl, glob, os, re, sys, threading
+
+SYSFS, DEVFS, QUIRKS, LPSTAT_V, LPSTAT_P = sys.argv[1:6]
+ASK_MS = 3000  # a printer that works answers within a few milliseconds
+SPACE = " \f\n\r\t\v"
+
+
+class Control(ctypes.Structure):  # struct usbdevfs_ctrltransfer
+    _fields_ = [("bRequestType", ctypes.c_uint8), ("bRequest", ctypes.c_uint8), ("wValue", ctypes.c_uint16),
+                ("wIndex", ctypes.c_uint16), ("wLength", ctypes.c_uint16), ("timeout", ctypes.c_uint32),
+                ("data", ctypes.c_void_p)]
+
+
+USBDEVFS_CONTROL = (3 << 30) | (ctypes.sizeof(Control) << 16) | (ord("U") << 8)
+
+
+def raw(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def usb_string(path):  # a USB string as CUPS reads it (through libusb): other than ASCII becomes "?"
+    data = raw(path)
+    units = data[:-1] if data.endswith(b"\n") else data
+    units = units.decode("utf-8", "replace").encode("utf-16-le")
+    return "".join(chr(lo) if lo < 128 and not hi else "?" for lo, hi in zip(units[::2], units[1::2]))
+
+
+def special_cases():  # printers CUPS leaves alone ("blacklist") or prints to although they do not say they are printers
+    cases = {}
+    for path in glob.glob(QUIRKS + "/*"):
+        for line in raw(path).decode("ascii", "replace").splitlines():
+            m = re.match(r"0x([0-9a-fA-F]{4})\s+(?:0x([0-9a-fA-F]{4})\s+)?(.*)", line)
+            if m and re.search(r"\b(blacklist|vendor-class)\b", m.group(3)):
+                cases[m.group(1).lower(), (m.group(2) or "0000").lower()] = m.group(3)
+    return cases
+
+
+def interfaces(dev, vendor_class):
+    """The classic printer interface (index, alternate setting), or None, and how many interfaces speak IPP over USB."""
+    data, want = raw(dev + "/descriptors"), raw(dev + "/bConfigurationValue").strip()
+    order, found, ipp, alts, cur, active = [], {}, set(), {}, None, False
+    if data:
+        i = 18  # after the device descriptor
+        while i + 2 <= len(data) and data[i] >= 2:
+            d = data[i:i + data[i]]
+            if d[1] == 2 and len(d) >= 6:  # a configuration
+                active = not want.isdigit() or d[5] == int(want)
+                cur = None
+            elif d[1] == 4 and len(d) >= 8 and active:  # an interface, or an alternate setting of it
+                if d[2] not in order:
+                    order.append(d[2])
+                alts[d[2]] = alts.get(d[2], -1) + 1
+                cur = (order.index(d[2]), alts[d[2]], d[5], d[6], d[7])
+                if cur[2:] == (7, 1, 4):
+                    ipp.add(d[2])
+            elif d[1] == 5 and len(d) >= 4 and cur and d[3] & 3 == 2 and not d[2] & 0x80:  # it takes data
+                index, alt, cls, sub, proto = cur
+                if proto in (1, 2) and ((cls, sub) == (7, 1) or vendor_class) and proto >= found.get(index, (0, 0))[1]:
+                    found[index] = (alt, proto)
+            i += data[i]
+    else:  # no descriptors file: what the interface folders say
+        for index, path in enumerate(sorted(glob.glob(glob.escape(dev) + ":*"))):
+            cls, sub, proto = (raw(path + "/bInterface" + n).strip() for n in ("Class", "SubClass", "Protocol"))
+            if (cls, sub) == (b"07", b"01"):
+                if proto in (b"01", b"02"):
+                    found[index] = (0, int(proto))
+                elif proto == b"04":
+                    ipp.add(index)
+    best = max(found, key=lambda n: (found[n][1], -n)) if found else None
+    return (None if best is None else (best, found[best][0])), len(ipp)
+
+
+def ask_identity(dev, index, alt):
+    """Asks the printer itself who it is (its IEEE-1284 device id). Linux allows this at any time: it does not take the
+    printer away from a print job, and a printer that hangs only costs its own time limit."""
+    try:
+        node = "%s/%03d/%03d" % (DEVFS, int(raw(dev + "/busnum")), int(raw(dev + "/devnum")))
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        return "?", ""
+    buf = ctypes.create_string_buffer(1026)
+    try:
+        fcntl.ioctl(fd, USBDEVFS_CONTROL, Control(0xA1, 0, 0, index << 8 | alt, 1024, ASK_MS, ctypes.addressof(buf)))
+    except OSError as e:
+        if e.errno in (errno.EPIPE, errno.EINVAL):
+            return "yes", ""  # it answers, but has no such id
+        return ("?" if e.errno in (errno.EACCES, errno.EPERM, errno.ENOTTY, errno.EBUSY) else "no"), ""
+    finally:
+        os.close(fd)
+    data = buf.raw
+    length = data[0] << 8 | data[1]
+    if not 14 <= length <= 1024:
+        length = min(data[1] << 8 | data[0], 1024)  # some makers store it the wrong way round
+    return "yes", (data[2:length].split(b"\0")[0].decode("latin-1") if length >= 14 else "")
+
+
+def id_values(did):  # the fields of a device id; the rules are those of CUPS' _cupsGet1284Values
+    values, rest = {}, did
+    while True:
+        key, colon, rest = rest.lstrip(SPACE).partition(":")
+        rest = rest.lstrip(SPACE)
+        if not colon or not rest:
+            return values
+        value, _, rest = rest.partition(";")
+        if key.rstrip(SPACE):
+            values[key.rstrip(SPACE)[:255].lower()] = value[:255].rstrip(SPACE)
+
+
+def first(values, *names):
+    return next((values[n] for n in names if n in values), None)
+
+
+def normalize(name):  # as CUPS' _ppdNormalizeMakeAndModel
+    s = name.lstrip(SPACE)
+    low = s.lower()
+    if s.startswith("("):
+        s = s[1:].rpartition(")")[0] or s[1:]
+    elif low.startswith("xprint "):
+        s = "Xerox " + s
+    elif low.startswith("eastman"):
+        s = "Kodak " + s[7:]
+    elif low.startswith("laserwriter"):
+        s = "Apple LaserWriter" + s[11:]
+    elif low.startswith("colorpoint"):
+        s = "Seiko " + s
+    elif low.startswith("fiery"):
+        s = "EFI " + s
+    elif low.startswith(("ps ", "colorpass")):
+        s = "Canon " + s
+    elif low.startswith(("designjet", "deskjet")):
+        s = "HP " + s
+    for old, new in (("agfa", "AGFA"), ("hewlett-packard hp ", "HP "), ("hewlett-packard ", "HP "),
+                     ("lexmark international", "Lexmark "), ("herk", "LHAG"), ("linotype", "LHAG")):
+        if s.lower().startswith(old):
+            s = new + s[len(old):]
+            break
+    return s.rstrip(SPACE)
+
+
+def make_and_model(values):  # as CUPS' backendGetMakeModel
+    model, maker = first(values, "model", "mdl"), first(values, "manufacturer", "mfg")
+    if model is not None:
+        if maker is None or model.lower().startswith(maker.lower()):
+            return normalize(model)
+        return normalize(maker + " " + model)
+    text = first(values, "description", "des") or ""
+    if len(text) >= 8 and re.search(r"\s", text) and re.search("[A-Za-z]", text):
+        return normalize(text)
+    return ""
+
+
+def encode(text, reserved=""):
+    return "".join("%%%02X" % ord(c) if c == "%" or c <= " " or ord(c) > 127 or c in reserved else c for c in text)
+
+
+def device_uri(values, maker, product, serial, index):  # the address CUPS' USB backend gives the printer (make_device_uri)
+    mfg, mdl, des = first(values, "manufacturer", "mfg"), first(values, "model", "mdl"), None
+    mfg = maker if mfg is None and maker else mfg
+    mdl = product if mdl is None and product else mdl
+    if mfg is None:
+        des = first(values, "description", "des") if mdl is None else None
+        mfg = (normalize(mdl if mdl is not None else des) if mdl is not None or des is not None else "Unknown").split(" ")[0]
+    else:
+        mfg = {"hewlett-packard": "HP", "lexmark international": "Lexmark"}.get(mfg.lower(), mfg)
+    if mdl is None:
+        mdl = des if des is not None else "Printer" if mfg.lower().startswith("unknown") else "Unknown Model"
+    if mdl.lower().startswith(mfg.lower()) and mdl[len(mfg):len(mfg) + 1] in tuple(SPACE):
+        mdl = mdl[len(mfg):].lstrip(SPACE)
+    options = (["serial=" + serial] if serial else []) + (["interface=%d" % index] if index else [])
+    path, mark, query = ("/" + mdl + ("?" + "&".join(options) if options else "")).partition("?")
+    return "usb://" + encode(mfg, "\"#/:<>?@[\\]^`{|}") + encode(path) + encode(mark + query)
+
+
+def decode(text):
+    return re.sub("%([0-9A-Fa-f]{2})", lambda m: chr(int(m.group(1), 16)), text)
+
+
+def norm(name):  # for comparing names: letters and digits only, "Hewlett-Packard" as "hp", no "series" at the end
+    return re.sub("series$", "", re.sub("[^a-z0-9]", "", name.lower().replace("hewlett-packard", "hp")))
+
+
+def queues():
+    described, name, found = {}, "", []
+    for line in LPSTAT_P.splitlines():
+        m = re.match(r"printer (\S+) ", line)
+        if m:
+            name = m.group(1)
+        elif line.strip().startswith("Description:"):
+            described[name] = line.split(":", 1)[1].strip()
+    for line in LPSTAT_V.splitlines():
+        m = re.match(r"device for (\S+): (.+)", line)
+        if m:
+            found.append((m.group(1), m.group(2), described.get(m.group(1), "")))
+    return found
+
+
+def queue_for(printer, found, taken):
+    """The queue that prints on this printer: by its address, else by its serial number, else by its model."""
+    names = {norm(n) for n in (printer["mm"], printer["name"], printer["product"]) if norm(n)}
+    known = bool(printer["did"] or printer["product"])
+    best = (0, "")
+    for name, uri, described in found:
+        score = 0
+        if uri.startswith(("usb://", "hp:/usb/")):
+            path, _, query = uri[6 if uri.startswith("usb:") else 8:].partition("?")
+            models = {norm(decode(path)), norm(decode(path.partition("/")[2]))}  # with and without the maker
+            serial = decode(dict(o.partition("=")[::2] for o in query.split("&")).get("serial", ""))
+            same = bool(names & models - {""})
+            if printer["uri"] and uri == printer["uri"]:
+                score = 4
+            elif serial and serial == printer["serial"]:
+                score = 3 if same or not known else 0
+            elif same and not (serial and serial != "?" and printer["serial"]):
+                score = 2
+        elif printer["ipp"] and name not in taken and re.match(r"ipps?://(127\.0\.0\.1|localhost|\[::1\]):6\d{4}/", uri):
+            score = 1 if norm(described) in names or norm(name) in names else 0
+        best = max(best, (score, name), key=lambda b: b[0])
+    if best[0] == 1:
+        taken.add(best[1])
+    return best[1]
+
+
+def vendor_name(dev):  # the maker by its USB number, from udev's database, for a printer that gives no name
+    m = re.search(r"^E:ID_VENDOR_FROM_DATABASE=(.+)$",
+                  raw("/run/udev/data/c" + raw(dev + "/dev").decode("ascii", "replace").strip()).decode("utf-8", "replace"), re.M)
+    return m.group(1) if m else ""
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    printers, cases = [], special_cases()
+    for path in sorted(glob.glob(glob.escape(SYSFS) + "/*")):
+        base = os.path.basename(path)
+        if ":" in base or not os.path.exists(path + "/idVendor"):
+            continue
+        vid, pid = (raw(path + "/id" + n).decode("ascii", "replace").strip().lower() for n in ("Vendor", "Product"))
+        case = cases.get((vid, pid), cases.get((vid, "0000"), ""))
+        classic, ipp = interfaces(path, "vendor-class" in case)
+        if "blacklist" in case or (classic is None and ipp < 2):
+            continue
+        printers.append(dict(dev=path, path=base, ids=vid + ":" + pid, classic=classic, ipp=ipp >= 2, answers="?", did="",
+                             maker=usb_string(path + "/manufacturer"), product=usb_string(path + "/product"),
+                             serial=usb_string(path + "/serial")))
+
+    def identify(p):
+        if p["classic"]:
+            p["answers"], p["did"] = ask_identity(p["dev"], *p["classic"])
+        if not p["did"]:  # what it told the kernel when it was plugged in
+            for f in sorted(glob.glob(glob.escape(p["dev"]) + ":*/ieee1284_id")):
+                p["did"] = p["did"] or raw(f).split(b"\0")[0].decode("latin-1")
+
+    threads = [threading.Thread(target=identify, args=(p,), daemon=True) for p in printers]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(ASK_MS / 1000 + 5)
+    found, taken = queues(), set()
+    for p in printers:
+        values = id_values(p["did"])
+        maker, product = p["maker"], p["product"]
+        p["mm"] = make_and_model(values)
+        if not p["mm"] and product:
+            p["mm"] = normalize(product if not maker or product.lower().startswith(maker.lower()) else maker + " " + product)
+        # Without an answer and without an id, its address is not known: CUPS makes it from the id.
+        p["uri"] = device_uri(values, maker, product, p["serial"], p["classic"][0]) \
+            if p["classic"] and (p["did"] or p["answers"] == "yes") else ""
+        p["name"] = p["mm"] or "%s printer (USB id %s)" % (vendor_name(p["dev"]) or "USB", p["ids"])
+        kind = "+".join(["usb"] * bool(p["classic"]) + ["ipp"] * p["ipp"])
+        line = (p["path"], p["ids"], kind, p["answers"], queue_for(p, found, taken), p["uri"],
+                p["did"].encode("latin-1", "replace").decode("utf-8", "replace"), p["mm"], p["name"])
+        print("\x1f".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(field)) for field in line))
+    sys.stdout.flush()
+    os._exit(0)  # do not wait for a printer that still hangs
+
+
+main()
+__USB_PRINTERS_PY__
+}
+
+# Prints "uri US device-id US make-and-model" (US = \x1f) for each USB printer CUPS itself finds within 28 seconds
+# (its limit for a request is 30). The options have to come before -v: lpinfo starts its search as soon as it reads that.
+cups_usb_devices() {
+  { timeout 45 lpinfo --timeout 28 -l --include-schemes usb -v 2>/dev/null || true; } | awk '
     function flush() { if (uri ~ /^usb:\/\//) printf "%s\037%s\037%s\n", uri, did, mm; uri = did = mm = "" }
     /^Device:/                  { flush(); sub(/^Device: uri = /, ""); uri = $0 }
     /^[ \t]+make-and-model = /  { sub(/^[ \t]+make-and-model = /, ""); mm = $0 }
@@ -405,10 +798,8 @@ ippusb_uris() {
   done
 }
 
-# ---------------------------------------------- what the kernel sees (apart from CUPS)
-# CUPS lists a USB printer only when it answers; the kernel lists every USB device that is plugged in
-# and switched on. Comparing the two tells a printer CUPS has not found yet (still starting, a poor
-# cable) from one that is not there at all, and tells HP printers, which scan with HP's own driver.
+# The kernel's own list of USB devices, printers or not: for --diagnose, and to tell HP printers, which scan with
+# HP's own driver.
 
 sysfs_text() {  # the text in a sysfs file on one line; nothing if there is no such file
   [[ -r $1 ]] || return 0
@@ -450,35 +841,28 @@ package_installed() {
 # is a scanner at all, and the scan finds nothing; libsane-hpaio does not depend on it.
 hpaio_installed() { package_installed libsane-hpaio && package_installed hplip-data; }
 
-# Warns about a USB printer that is plugged in but that CUPS did not list. <listed> is what CUPS listed,
-# as text (its device lines and the models of the driverless printers).
-report_unlisted_printers() {  # report_unlisted_printers <listed-text> <number listed>
-  local hay path ids maker model ifs key seen reported=0
-  seen=$(usb_printers_seen | grep -c . || true)
-  (( seen > $2 )) || return 0
-  hay=$(norm_model "$1")
-  while IFS=$'\x1f' read -r path ids maker model ifs; do
-    [[ -n $path ]] || continue
-    key=$(norm_model "$model")
-    [[ -n $key && $hay == *"$key"* ]] && continue
-    warn "A USB printer is plugged in, but CUPS cannot see it: ${maker:+$maker }${model:-(no name)} (USB id $ids)."
-    reported=1
-  done < <(usb_printers_seen)
-  (( reported )) || return 0
-  info "  A printer that was switched on a moment ago may need a minute (HP printers often do): wait until its"
-  info "  lights stop blinking, then run this again. If it still is not found, switch it off, wait 10 seconds and"
-  info "  switch it on again, and plug it straight into the Pi with a short cable (not into a hub), or try another port."
-  info "  To see what this machine sees:  sudo bash install.sh --diagnose"
+# Fills DRIVER_LIST with all the drivers CUPS has (lpinfo -l -m), unless it has them already. The first time after
+# drivers were installed, CUPS reads through thousands of files for that, and since a security update of 2026 it ends
+# every request that takes longer than 30 seconds. So ask again if nothing comes: by then the files are in memory.
+load_drivers() {
+  local n
+  for n in 1 2 3 4 5 6 7 8; do
+    [[ -z $DRIVER_LIST ]] || return 0
+    if (( n == 2 )); then info "CUPS is reading through its drivers. The first time, that can take a few minutes..."; fi
+    if (( n > 1 )); then sleep 1; fi
+    DRIVER_LIST=$(LC_ALL=C lpinfo -l -m 2>/dev/null) || DRIVER_LIST=""
+  done
+  [[ -n $DRIVER_LIST ]]
 }
 
 # Find the driver (PPD) for a printer by matching its manufacturer/model against the
-# full driver list (`lpinfo -m` cannot filter reliably). Exact matches only: a wrong
+# list of all drivers (`lpinfo -m` cannot filter reliably). Exact matches only: a wrong
 # driver prints garbage, so printing nothing and saying so is better than guessing.
 # Prints the PPD name, or nothing. Among matches, prefers ones that need no proprietary plugin,
 # then the printer maker's own driver (HP's, from HPLIP, for HP printers), then recommended ones.
 pick_driver() {  # pick_driver <device-id> <make-and-model>
   # shellcheck disable=SC2016  # awk program, not shell
-  lpinfo -l -m 2>/dev/null | awk -v did="$1" -v mm="$2" '
+  printf '%s\n' "$DRIVER_LIST" | awk -v did="$1" -v mm="$2" '
     function norm(s) {  # lowercase, alphanumerics only, no trailing "series"
       s = tolower(s); gsub(/hewlett-packard/, "hp", s); gsub(/[^a-z0-9]/, "", s); sub(/series$/, "", s); return s
     }
@@ -606,7 +990,10 @@ explain_no_driver() {
   if is_hp "$1" "$2"; then
     info "  HP driver:       $(hp_driver_installed && echo 'installed (HPLIP hpcups)' || echo 'not installed')"
   fi
-  hits=$(lpinfo -m 2>/dev/null | grep -iF -- "$model" | head -n 5 || true)
+  hits=$(printf '%s\n' "$DRIVER_LIST" | awk '
+    /^Model:/                  { sub(/^Model:[ \t]+name = /, ""); name = $0 }
+    /^[ \t]+make-and-model = / { sub(/^[ \t]+make-and-model = /, ""); print name " " $0 }' |
+    grep -iF -- "$model" | head -n 5 || true)
   info "  Installed drivers mentioning '$model':"
   while IFS= read -r line; do info "    $line"; done <<<"${hits:-(none)}"
 }
@@ -630,6 +1017,9 @@ usb_queues() {
     }'
 }
 
+queue_at() {  # queue_at <uri>: the queue that prints to this address, if there is one
+  usb_queues | uri=$1 awk -F '\037' '$2 == ENVIRON["uri"] && name == "" { name = $1 } END { print name }'
+}
 queue_description() {  # queue_description <queue>: the name people see, e.g. "Canon MF3010"
   { LC_ALL=C lpstat -l -p "$1" 2>/dev/null || true; } |
     sed -n '/^[[:space:]]*Description: /{s/^[[:space:]]*Description: //p;q}'
@@ -756,7 +1146,7 @@ label_defaults() {  # label_defaults <device-id> <make-and-model>
 labels_remember() {  # labels_remember <queue> <language> <dpi> <head_mm> <make-and-model>
   install -d -m 755 "$STATE_DIR"
   python3 -I - "$LABELS_FILE" "$@" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path, queue, language, dpi, head, model = sys.argv[1:7]
 try:
     with open(path, encoding="utf-8") as f:
@@ -774,11 +1164,12 @@ entry.setdefault("dpi", int(dpi))
 entry.setdefault("head_mm", int(head))
 entry["model"] = model
 data[queue] = entry
-tmp = path + ".tmp"
-with open(tmp, "w", encoding="utf-8") as f:
+# A new file with a name of its own: the folder belongs to the web app, so never write through a file that is there
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".labels-")
+with open(fd, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
-os.chmod(tmp, 0o644)
+    os.fchmod(f.fileno(), 0o644)
 os.replace(tmp, path)
 PY
 }
@@ -787,7 +1178,7 @@ PY
 labels_prune() {  # labels_prune <queue>...: the queues that exist
   [[ -f $LABELS_FILE ]] || return 0
   python3 -I - "$LABELS_FILE" "$@" <<'PY'
-import json, os, sys
+import json, os, sys, tempfile
 path, keep = sys.argv[1], set(sys.argv[2:])
 try:
     with open(path, encoding="utf-8") as f:
@@ -796,11 +1187,11 @@ except (OSError, ValueError):
     sys.exit(0)
 if isinstance(data, dict) and any(k not in keep for k in data):
     data = {k: v for k, v in data.items() if k in keep}
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".labels-")
+    with open(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
         f.write("\n")
-    os.chmod(tmp, 0o644)
+        os.fchmod(f.fileno(), 0o644)
     os.replace(tmp, path)
 PY
 }
@@ -815,8 +1206,13 @@ ensure_label_support() {
   (( LABEL_SUPPORT_CHECKED )) && return 0
   LABEL_SUPPORT_CHECKED=1
   command -v gs >/dev/null || apt_install ghostscript || warn "Ghostscript is missing: PDFs cannot be printed on label printers."
-  python3 -c 'import PIL' 2>/dev/null || apt_install python3-pil ||
-    warn "python3-pil is missing: images and PDFs cannot be printed on label printers."
+  if ! python3 -c 'import PIL' 2>/dev/null; then
+    if apt_install python3-pil; then
+      systemctl try-restart "$APP" 2>/dev/null || true  # the web app looks for it when it starts
+    else
+      warn "python3-pil is missing: images and PDFs cannot be printed on label printers."
+    fi
+  fi
   return 0
 }
 
@@ -829,6 +1225,7 @@ setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model
   name=$(queue_name_for "${mm:-Label printer}")
   if ! add_queue "$name" "$uri" "${mm:-$name}" -m raw; then
     warn "Could not set up the label printer '${mm:-$uri}'"
+    SETUP_REASON="CUPS did not accept it."
     return 1
   fi
   labels_remember "$name" "$lang" "$dpi" "$head" "${mm:-$name}"
@@ -866,13 +1263,19 @@ setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
     return
   fi
   # The printer maker's own driver: HP's comes with the distribution, Canon's from Canon.
-  if is_hp "$did" "$mm" && ! hp_driver_installed; then
-    install_hp_driver || true
+  if is_hp "$did" "$mm" && ! hp_driver_installed && install_hp_driver; then
+    DRIVER_LIST=""  # there are new ones
+  fi
+  if ! load_drivers; then
+    warn "CUPS did not list its drivers, so '${mm:-$uri}' could not be set up. Please run this again: $(rerun)"
+    SETUP_REASON="The Pi was too busy to list its drivers. Switch the printer off and on again to retry."
+    return 1
   fi
   ppd=$(pick_driver "$did" "$mm")
   if [[ -z $ppd ]] && is_canon "$did" "$mm" && ! canon_driver_installed && install_canon_driver; then
     for _ in 1 2 3; do  # CUPS has just been restarted by the driver package
-      ppd=$(pick_driver "$did" "$mm")
+      DRIVER_LIST=""
+      if load_drivers; then ppd=$(pick_driver "$did" "$mm"); fi
       [[ -n $ppd ]] && break
       sleep 2
     done
@@ -884,9 +1287,11 @@ setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
   if [[ -z $ppd ]]; then
     warn "No driver found for '${mm:-$uri}'. See 'Troubleshooting' in README.md."
     explain_no_driver "$did" "$mm"
+    SETUP_REASON="No driver was found for it."
     if ! is_hp "$did" "$mm" && ! is_canon "$did" "$mm"; then
-      info "  A label or barcode printer? Run this again as: sudo bash install.sh --label-printer tspl"
+      info "  A label or barcode printer? Run this again as: $(rerun --label-printer tspl)"
       info "  (tspl for TSC and most others, zpl for Zebra, epl for old Zebra / Eltron models)"
+      SETUP_REASON+=" If it is a label printer, run on the Pi: $(rerun --label-printer tspl)"
     fi
     return 1
   fi
@@ -896,14 +1301,214 @@ setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
     return 0
   fi
   warn "Could not set up '${mm:-$uri}' with driver $ppd"
+  SETUP_REASON="CUPS did not accept its driver."
   return 1
 }
 
-# Sets up every USB printer that is plugged in and switched on. Printers that are set up
-# already are left alone, so running this again only adds new ones.
+# Tells the web page about a printer that is being set up or could not be: "working", "ready", "failed" (with the
+# reason), "silent" (set up, but it does not answer), or "forget" (nothing to say any more).
+setup_status() {  # setup_status <bus path> <state> [<name>] [<reason>]
+  [[ $2 != forget || -f $SETUP_STATUS ]] || return 0
+  install -d -m 755 "${SETUP_STATUS%/*}" 2>/dev/null || return 0
+  python3 -I - "$SETUP_STATUS" "$USB_SYSFS" "$$" "$1" "$2" "${3:-}" "${4:-}" 2>/dev/null <<'PY' || true
+import json, os, sys, tempfile, time
+path, sysfs, pid, usb, state, name, reason = sys.argv[1:8]
+
+def devnum(dev):  # the kernel gives a device a new number every time it is plugged in or switched on
+    try:
+        with open("%s/%s/devnum" % (sysfs, dev)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+try:
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+except (OSError, ValueError):
+    data = {}
+data = {k: v for k, v in data.items() if devnum(k) and v.get("devnum") == devnum(k)}
+if state != "forget":
+    now = time.clock_gettime(time.CLOCK_BOOTTIME)  # the Pi has no battery-backed clock: its time of day may still jump
+    data[usb] = {"name": name, "state": state, "reason": reason, "devnum": devnum(usb), "time": now, "pid": int(pid)}
+elif data.get(usb, {}).get("state") != "ready":  # "it is ready" stays on the page for a moment
+    data.pop(usb, None)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+with open(fd, "w", encoding="utf-8") as f:
+    json.dump(data, f)
+    os.fchmod(f.fileno(), 0o644)
+os.replace(tmp, path)
+PY
+}
+
+# Sets up every connected USB printer that has no queue yet, and leaves the others as they are. Used by the installer
+# and by auto detect. A printer that was switched on a moment ago may say who it is only after its own start-up, which
+# can take a minute: it gets time for that, without holding up the others.
+connect_printers() {
+  local path ids kind answers queue uri did mm name key waiting announced="|" told="|"
+  local start=$SECONDS patience=60 ports=0 all_ipp=0 ipp_failed=0 ask_cups=0
+  local -A result=() driverless=()  # result: "known" (it had a queue), "ready" (it has one now), or why it has none
+  if (( HOTPLUG )); then patience=180; fi  # nobody is watching it wait
+  while :; do
+    waiting=0
+    FOUND_PRINTERS=$(usb_printers)
+    while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do  # the web page says so at once
+      if [[ -n $path && -z $queue && -z ${result[$path]:-} && $announced != *"|$path $name|"* ]]; then
+        setup_status "$path" working "$name"
+        announced+="$path $name|"
+      fi
+    done <<<"$FOUND_PRINTERS"
+    connect_ipp_printers
+    all_ipp=$(awk -F '\037' '$3 ~ /ipp/ { n++ } END { print n + 0 }' <<<"$FOUND_PRINTERS")
+
+    while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
+      [[ -n $path && -z ${result[$path]:-} ]] || continue
+      key=$(norm_model "$mm")
+      if [[ -z $queue && -n $uri ]]; then queue=$(queue_at "$uri"); fi  # in case CUPS was restarting a moment ago
+      if [[ $kind == *ipp* ]] &&
+         { (( ports >= all_ipp && ! ipp_failed )) || [[ -n $key && -n ${driverless[$key]:-} ]]; }; then
+        result[$path]=ready  # done by connect_ipp_printers
+      elif [[ -n $queue ]]; then
+        already_set_up "$queue" "$mm"
+        refresh_label_entry "$queue" "$did" "$mm"
+        result[$path]=known
+      elif [[ $kind == *ipp* ]] && (( ! ipp_failed && SECONDS - start < 30 )) && command -v ipp-usb >/dev/null; then
+        waiting=1  # ipp-usb needs a moment to find it
+      elif [[ -n $uri ]]; then
+        SETUP_REASON=""
+        if setup_usb_printer "$uri" "$did" "$mm" </dev/null; then result[$path]=ready
+        else result[$path]=${SETUP_REASON:-CUPS did not accept it.}; fi
+      elif [[ $kind == ipp ]]; then
+        warn "$name only speaks IPP over USB, and ipp-usb does not serve it."
+        info "  See: systemctl status ipp-usb"
+        result[$path]="It needs the ipp-usb service, which does not serve it."
+      elif [[ $answers == "?" ]]; then
+        ask_cups=1  # this system does not let this script talk to the printer: maybe it lets CUPS
+        result[$path]="The Pi could not find out what printer this is."
+      elif (( SECONDS - start < patience )); then
+        waiting=1
+        if [[ $told != *"|$path|"* ]]; then
+          info "$name is plugged in but does not answer yet. Giving it time (printers need a while after switching on)..."
+          told+="$path|"
+        fi
+      else
+        warn "$name is plugged in, but it does not answer."
+        info "  Some printers need a few minutes after they are switched on. If it still is not found then, switch it off,"
+        info "  wait 10 seconds and switch it on again, and plug it straight into the Pi with a short cable (not into a hub),"
+        info "  or try another port. To see what this machine sees:  $(rerun --diagnose)"
+        result[$path]="It does not answer. Switch it off, wait 10 seconds and switch it on again."
+      fi
+      case ${result[$path]:-} in
+        ""|known) ;;
+        ready) if [[ -z $queue ]]; then setup_status "$path" ready "$name"; fi ;;
+        *) setup_status "$path" failed "$name" "${result[$path]}" ;;
+      esac
+    done <<<"$FOUND_PRINTERS"
+
+    if [[ -z $FOUND_PRINTERS ]] && (( ! HOTPLUG && SECONDS - start < 8 )) && [[ -n $(usb_sysfs_list) ]]; then waiting=1; fi
+    (( waiting )) || break
+    sleep 1
+  done
+  CONNECTED=$(grep -c . <<<"$FOUND_PRINTERS" || true)
+  if (( ports > CONNECTED )); then CONNECTED=$ports; fi
+
+  # Where the kernel does not list the USB devices (some containers), all there is is what CUPS finds.
+  if [[ -z $FOUND_PRINTERS && -z $(usb_sysfs_list) ]]; then ask_cups=2; fi
+  if (( ask_cups )); then connect_printers_cups_finds; fi
+  check_answers "$start"
+}
+
+# The part of connect_printers (whose variables it uses) for printers that speak IPP over USB. They need no driver:
+# ipp-usb serves each of them on a port of this machine.
+connect_ipp_printers() {
+  local uri mm key name queue
+  ports=0
+  while IFS= read -r uri; do
+    [[ -n $uri ]] || continue
+    ports=$((ports + 1))
+    [[ -z ${result[$uri]:-} ]] || continue
+    mm=$(ippusb_model "$uri")
+    key=$(norm_model "$mm")
+    queue=$(queue_at "$uri")
+    if [[ -n $queue ]]; then
+      already_set_up "$queue" "$mm"
+    else
+      name=$(queue_name_for "${mm:-USB printer}")
+      if ! add_queue "$name" "$uri" "${mm:-$name}" -m everywhere; then
+        warn "Could not set up the driverless printer at $uri"
+        result[$uri]=failed
+        ipp_failed=1
+        continue
+      fi
+      info "Added '$name'${mm:+ ($mm)} using driverless printing"
+    fi
+    result[$uri]=ready
+    if [[ -n $key ]]; then driverless[$key]=1; fi  # (an empty key is an error for bash)
+  done < <(ippusb_uris)
+}
+
+# The part of connect_printers for printers that this script cannot ask itself: what does CUPS find?
+connect_printers_cups_finds() {
+  local uri did mm key queue devices="" _
+  for _ in 1 2 3 4 5 6 7 8; do
+    devices=$(cups_usb_devices)
+    [[ -n $devices ]] || (( ask_cups < 2 )) && break
+    sleep 2
+  done
+  while IFS=$'\x1f' read -r uri did mm; do
+    [[ -n $uri ]] || continue
+    key=$(norm_model "$mm")
+    [[ -n $key && -n ${driverless[$key]:-} ]] && continue
+    queue=$(queue_at "$uri")
+    if [[ -n $queue ]]; then
+      (( ask_cups == 2 )) || continue
+      already_set_up "$queue" "$mm"
+      refresh_label_entry "$queue" "$did" "$mm"
+    else
+      setup_usb_printer "$uri" "$did" "$mm" </dev/null || true
+    fi
+    if (( ask_cups == 2 )); then CONNECTED=$((CONNECTED + 1)); fi
+  done <<<"$devices"
+}
+
+# Says which of the printers that have a queue do not answer, so cannot print. One that was switched on a moment ago
+# gets a minute, counted from <start>, to finish its own start-up.
+check_answers() {  # check_answers <start>
+  local path ids kind answers queue uri did mm name told=0 silent
+  while :; do
+    silent=$(awk -F '\037' '$4 == "no" && $5 != "" && $3 ~ /usb/ { n++ } END { print n + 0 }' <<<"$FOUND_PRINTERS")
+    (( silent && SECONDS - $1 < 60 )) || break
+    if (( ! told )); then
+      info "A printer that is set up does not answer; waiting up to a minute in case it is still starting..."
+      told=1
+    fi
+    sleep 2
+    FOUND_PRINTERS=$(usb_printers)
+  done
+  while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
+    [[ -n $path && -n $queue && $kind == *usb* ]] || continue
+    if [[ $answers == no ]]; then
+      name=$(queue_description "$queue")
+      warn "'${name:-$queue}' does not answer, so it cannot print. Switch it off, wait 10 seconds and switch it on again."
+      info "  If that does not help or it happens again, try another USB cable or port. (While it hangs, every job on the"
+      info "  other USB printers starts up to half a minute late.)"
+      setup_status "$path" silent "${name:-$queue}"
+    else
+      setup_status "$path" forget
+    fi
+  done <<<"$FOUND_PRINTERS"
+}
+
+# The default printer is used for jobs that do not name one.
+ensure_default_printer() {
+  local first
+  first=$(usb_queues | awk -F '\037' 'NR == 1 { print $1 }')
+  [[ -n $first ]] || return 1
+  LC_ALL=C lpstat -d 2>/dev/null | grep -q "system default destination:" || lpadmin -d "$first"
+}
+
 setup_printers() {
   say "Setting up the USB printers"
-  local name uri did mm key first connected=0 _
+  local name uri
   if (( RESET_PRINTER )); then
     while IFS=$'\x1f' read -r name uri; do
       [[ -n $name ]] || continue
@@ -911,89 +1516,27 @@ setup_printers() {
     done < <(usb_queues)
   fi
 
-  # Printer was already plugged in before ipp-usb existed: replay the "add" event of USB printers
-  # (class 07/01) so ipp-usb's udev rule fires. Other USB devices are left alone.
+  # Printer was already plugged in before ipp-usb existed: replay the "add" event of printers that speak
+  # IPP over USB (interface 07/01/04) so ipp-usb's udev rule fires. Other USB devices are left alone.
   command -v udevadm >/dev/null && {
     udevadm control --reload-rules 2>/dev/null || true
-    udevadm trigger --action=add --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:0701*' 2>/dev/null || true
+    udevadm trigger --action=add --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:070104:*' 2>/dev/null || true
   }
 
   info "Looking for USB printers (make sure they are plugged in and switched on)..."
-  local uris devices seen listed start=$SECONDS limit told=0 handled=0
-  while :; do
-    uris=$(ippusb_uris); devices=$(usb_devices)
-    seen=$(usb_printers_seen | grep -c . || true)  # what the kernel sees
-    listed=$(( $(grep -c . <<<"$uris" || true) + $(grep -c . <<<"$devices" || true) ))
-    # Done when CUPS lists as many printers as the kernel sees (or any, where the kernel's list is not
-    # there). A printer that was switched on a moment ago answers CUPS only after its own start-up (an
-    # HP can take half a minute), so while the kernel sees one that CUPS does not list, wait up to a minute.
-    (( listed > 0 && listed >= seen )) && break
-    if (( seen > 0 )); then limit=60                      # a printer is there, CUPS cannot list it (yet)
-    elif [[ -n $(usb_sysfs_list) ]]; then limit=8         # the kernel lists USB devices, but no printer
-    else limit=25; fi                                     # no list from the kernel: wait for CUPS alone
-    (( SECONDS - start >= limit )) && break
-    if (( seen > listed && ! told )); then
-      info "A USB printer is plugged in but does not answer yet; waiting up to a minute (printers need a while after switching on)..."
-      told=1
-    fi
-    sleep 1
-  done
-
-  local -A queue_of=() driverless=()
-  while IFS=$'\x1f' read -r name uri; do
-    [[ -n $name ]] && queue_of[$uri]=$name
-  done < <(usb_queues)
-
-  # Printers that speak IPP over USB need no driver. CUPS' USB backend lists them a second time;
-  # their models are remembered so that second listing is skipped below.
-  while IFS= read -r uri; do
-    [[ -n $uri ]] || continue
-    connected=1; handled=$((handled + 1))
-    mm=$(ippusb_model "$uri")
-    key=$(norm_model "$mm")
-    [[ -n $key ]] && driverless[$key]=1  # (an empty key is an error for bash)
-    if [[ -n ${queue_of[$uri]:-} ]]; then
-      already_set_up "${queue_of[$uri]}" "$mm"
-      continue
-    fi
-    name=$(queue_name_for "${mm:-USB printer}")
-    if add_queue "$name" "$uri" "${mm:-$name}" -m everywhere; then
-      info "Added '$name'${mm:+ ($mm)} using driverless printing"
-    else
-      warn "Could not set up the driverless printer at $uri"
-    fi
-  done <<<"$uris"
-
-  while IFS=$'\x1f' read -r uri did mm; do
-    [[ -n $uri ]] || continue
-    key=$(norm_model "$mm")
-    [[ -n $key && -n ${driverless[$key]:-} ]] && continue
-    connected=1; handled=$((handled + 1))
-    if [[ -n ${queue_of[$uri]:-} ]]; then
-      already_set_up "${queue_of[$uri]}" "$mm"
-      refresh_label_entry "${queue_of[$uri]}" "$did" "$mm"
-    else
-      setup_usb_printer "$uri" "$did" "$mm" || true
-    fi
-  done <<<"$devices"
-
-  local listed_text=$devices k
-  for k in "${!driverless[@]}"; do listed_text+=" $k"; done
-  report_unlisted_printers "$listed_text" "$handled"
+  connect_printers
 
   local -a existing=()
   while IFS= read -r name; do existing+=("$name"); done < <({ LC_ALL=C lpstat -p 2>/dev/null || true; } |
                                                             awk '$1 == "printer" { print $2 }')
   labels_prune ${existing[@]+"${existing[@]}"}
 
-  first=$(usb_queues | awk -F '\037' 'NR == 1 { print $1 }')
-  if [[ -z $first ]]; then
-    warn "No USB printer was set up. Plug it in, switch it on, then run: sudo bash install.sh"
+  if ! ensure_default_printer; then
+    if [[ -f $HOTPLUG_RULE ]]; then warn "No USB printer was set up. Plug it in and switch it on: it is then set up by itself."
+    else warn "No USB printer was set up. Plug it in, switch it on, then run: $(rerun)"; fi
     return 1
   fi
-  # The default printer is used for jobs that do not name one.
-  LC_ALL=C lpstat -d 2>/dev/null | grep -q "system default destination:" || lpadmin -d "$first"
-  (( connected )) || warn "No USB printer is connected right now; the printers set up earlier are kept."
+  (( CONNECTED )) || warn "No USB printer is connected right now; the printers set up earlier are kept."
 }
 
 # ------------------------------------------------------------------ 3. LAN sharing
@@ -1099,6 +1642,72 @@ EOF
   fi
 }
 
+# ------------------------------------------------------------------ 5. auto detect
+# From now on a USB printer is set up by itself when it is plugged in or switched on: udev notices it and has
+# systemd run this script (the copy kept in $INSTALL_DIR) with --hotplug. That also happens at every start of the
+# Pi for each printer that is connected, and takes a second or two when there is nothing to do.
+setup_auto_detect() {
+  if (( ! AUTO_DETECT )); then
+    keep_installer_copy || true  # to run again later: see rerun
+    if [[ -e $HOTPLUG_RULE || -e $HOTPLUG_UNIT ]]; then
+      rm -f "$HOTPLUG_RULE" "$HOTPLUG_UNIT"
+      systemctl daemon-reload
+      udevadm control --reload-rules 2>/dev/null || true
+    fi
+    say "Auto detect is off"
+    info "To set up a printer later, plug it in, switch it on and run: $(rerun)"
+    return 0
+  fi
+  say "Turning on auto detect"
+  if ! command -v udevadm >/dev/null || ! keep_installer_copy; then
+    warn "Not possible here. To set up a printer later, plug it in, switch it on and run this again."
+    return 0
+  fi
+  cat >"$HOTPLUG_UNIT" <<EOF
+[Unit]
+Description=Set up the USB printer at %i
+After=cups.service
+Wants=cups.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALLER_COPY --hotplug
+# Usually seconds; a new printer's driver may have to be downloaded first
+TimeoutStartSec=2h
+Nice=10
+EOF
+  cat >"$HOTPLUG_RULE" <<EOF
+# Written by usb-wifi-print's install.sh: sets up a USB printer when it is plugged in or switched on.
+# To turn that off, run install.sh --no-auto-detect or remove this file.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:0701??:*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="$APP-hotplug@%k.service"
+EOF
+  systemctl daemon-reload
+  udevadm control --reload-rules 2>/dev/null || true
+  info "A USB printer that you plug in or switch on from now on is set up by itself."
+}
+
+# Keeps this script, for auto detect and to run it again. Fails if it does not run from a file that could be copied.
+keep_installer_copy() {
+  local src=${BASH_SOURCE[0]:-}
+  [[ -f $src ]] || return 1
+  install -d -m 755 "$INSTALL_DIR"
+  [[ $src -ef $INSTALLER_COPY ]] && return 0
+  # a new file, then a rename: auto detect may be running the old one at this moment
+  install -m 755 "$src" "$INSTALLER_COPY.new" && mv -f "$INSTALLER_COPY.new" "$INSTALLER_COPY"
+}
+
+# What systemd runs (install.sh --hotplug) when a USB printer was plugged in or switched on. Its messages are in the
+# system log: journalctl -u "usb-wifi-print-hotplug@*"
+hotplug() {
+  export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1  # no questions, and no restarts of other services
+  take_lock
+  wait_for_cups
+  # "|| true": as in the installer, a step that fails does not end the others
+  connect_printers || true
+  ensure_default_printer || true
+  add_hp_scanner_driver || true
+}
+
 # The address other devices should use: the source address of the default route.
 # (`hostname -I` may list a Docker, Tailscale or VPN address first.)
 lan_ip() {
@@ -1126,9 +1735,13 @@ confirm() {
   if ! (exec </dev/tty) 2>/dev/null; then
     die "there is no terminal to ask for confirmation on. To install without asking, add --yes (from curl: ... | sudo bash -s -- --yes)"
   fi
-  local codename updates_line="" reset_line=""
+  local codename updates_line="" reset_line="" auto_line=""
   if codename=$(updates_suite_missing); then
     updates_line=$'\n'"  - adds Ubuntu's '$codename-updates' package source, which this system is missing"
+  fi
+  if (( AUTO_DETECT )); then
+    auto_line=$'\n'"  - turns on auto detect: a USB printer that you plug in later is set up by itself, with its driver
+    (not wanted? add --no-auto-detect)"
   fi
   if (( RESET_PRINTER )); then
     reset_line=$'\n'"  --reset-printer: every USB printer setup is removed and set up again."
@@ -1142,7 +1755,7 @@ USB Wi-Fi Print Server, installer $VERSION, on $(hostname):
   - installs CUPS, printer drivers (the printer maker's own where one is needed) and a web app
   - sets up every USB printer that is plugged in and switched on, and shares it on your network
     (label printers such as TSC and Zebra print PDFs and images through the web page)
-  - starts a web page on port $PORT to print and scan from any device, also after every reboot
+  - starts a web page on port $PORT to print and scan from any device, also after every reboot$auto_line
   - repairs what would stop the install, if it finds any: an unfinished package install, or
     system files a power cut left empty or damaged (by reinstalling their packages)$updates_line
   Printers that are already set up are left as they are.$reset_line
@@ -1160,12 +1773,42 @@ EOF
 # ------------------------------------------------------------------ --diagnose
 # What this machine sees of its USB printers and scanners, for when one is not found. It changes
 # nothing, and what it prints has no passwords; the printers' USB serial numbers are hidden.
-hide_serials() { sed -E -e 's/(serial=)[^ &]+/\1(hidden)/g' -e 's/(SerialNumber: ).*/\1(hidden)/I'; }
+hide_serials() {
+  sed -E -e 's/(serial=)[^ &]+/\1(hidden)/g' -e 's/(SerialNumber: ).*/\1(hidden)/I' \
+         -e 's/((^|[;" ])(SN|SERN|SERIALNUMBER) ?: ?)[^;"]*/\1(hidden)/Ig'
+}
+
+# The programs that use a USB printer at this moment, and since when: "3 min  usb (process 1234), printer 1-1.2".
+# Only the program names: a print job's command line has the name of the document in it.
+printer_programs() {
+  local fd node pid dev where exe secs
+  while IFS=' ' read -r fd node; do  # programs that have a USB device open
+    pid=${fd#/proc/}; pid=${pid%%/*}
+    [[ $pid != "$$" ]] || continue
+    where=""
+    for dev in "$USB_SYSFS"/*-*; do
+      [[ $dev != *:* && -r $dev/devnum ]] || continue
+      if [[ $node == "$(printf '%s/%03d/%03d' "$USB_DEVFS" "$(<"$dev/busnum")" "$(<"$dev/devnum")")" ]]; then where=${dev##*/}; fi
+    done
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+    secs=$(ps -o etimes= -p "$pid" 2>/dev/null || true)
+    printf '%s (process %s) uses %s, running for %s s\n' "${exe##*/}" "$pid" "${where:-$node}" "${secs// /}"
+  done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$USB_DEVFS/*" -printf '%p %l\n' 2>/dev/null | sort -u -k2,2 -k1,1)
+  for pid in /proc/[0-9]*; do  # CUPS' searches and print jobs, whether they have reached the printer or not
+    exe=$(readlink "$pid/exe" 2>/dev/null || true)
+    case $exe in
+      */cups/backend/*|*/cups/daemon/cups-deviced|*/lpinfo)
+        secs=$(ps -o etimes= -p "${pid#/proc/}" 2>/dev/null || true)
+        printf '%s (process %s) is running for %s s\n' "${exe##*/}" "${pid#/proc/}" "${secs// /}" ;;
+    esac
+  done
+}
 
 diagnose() {
-  local path ids maker model ifs mark out cups_usb="" line pkg svc who=() seen=0 re=' 07[0-9a-f]{4} ' key hay qhay
+  local path ids maker model ifs mark out line pkg svc who=() seen=0 hung=0 re=' 07[0-9a-f]{4} ' start found
+  local kind answers queue uri did mm name
   say "What this machine sees  [installer $VERSION]"
-  info "System:   $(os_release_field PRETTY_NAME), $(uname -m), kernel $(uname -r)"
+  info "System:   $(os_release_field PRETTY_NAME), $(uname -m), kernel $(uname -r), $(uptime -p 2>/dev/null || true)"
   if [[ -r /proc/device-tree/model ]]; then info "Computer: $(tr -d '\000' </proc/device-tree/model)"; fi
 
   say "USB devices the kernel sees  (a printer has an interface starting with 07)"
@@ -1176,11 +1819,28 @@ diagnose() {
   done < <(usb_sysfs_list)
   [[ -n $(usb_sysfs_list) ]] || info "(none: this system does not list its USB devices)"
 
-  say "USB printers CUPS can list  (lpinfo -l -v)"
+  say "Programs that use a printer right now"
+  out=$(printer_programs)
+  if [[ -n $out ]]; then sed 's/^/    /' <<<"$out"; else info "(none)"; fi
+
+  say "USB printers, asked one by one"
+  found=$(usb_printers)
+  while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
+    [[ -n $path ]] || continue
+    case $answers in yes) line="answers" ;; no) line="DOES NOT ANSWER"; hung=1 ;; *) line="could not be asked" ;; esac
+    if [[ $kind == *ipp* ]]; then line+=", speaks IPP over USB"; fi
+    info "$path  $name: $line, $([[ -n $queue ]] && echo "set up as $queue" || echo "not set up")"
+    if [[ -n $uri ]]; then info "    address: $(hide_serials <<<"$uri")"; fi
+    if [[ -n $did ]]; then info "    says:    $(hide_serials <<<"$did")"; fi
+  done <<<"$found"
+  [[ -n $found ]] || info "(none)"
+
+  say "USB printers CUPS finds by itself  (lpinfo -v)"
   if command -v lpinfo >/dev/null && LC_ALL=C lpstat -r 2>/dev/null | grep -qx "scheduler is running"; then
-    cups_usb=$(timeout 60 lpinfo -l -v --include-schemes usb 2>&1 || true)
-    cups_usb=$(awk 'BEGIN { keep = 1 } /^Device:/ { keep = ($0 ~ /uri = usb:\/\//) } keep' <<<"$cups_usb")
-    if [[ -n $cups_usb ]]; then hide_serials <<<"$cups_usb" | sed 's/^/    /'; else info "(none: CUPS lists no USB printer)"; fi
+    start=$SECONDS
+    out=$(cups_usb_devices | cut -d $'\x1f' -f 1)
+    if [[ -n $out ]]; then hide_serials <<<"$out" | sed 's/^/    /'; else info "(none)"; fi
+    info "The search took $((SECONDS - start)) seconds."
   else
     info "(CUPS is not running or not installed)"
   fi
@@ -1188,6 +1848,8 @@ diagnose() {
   say "Printers set up  (lpstat)"
   { LC_ALL=C lpstat -v 2>&1 || true; } | hide_serials | sed 's/^/    /'
   { LC_ALL=C lpstat -p -d 2>&1 || true; } | sed 's/^/    /'
+  { LC_ALL=C lpstat -o 2>/dev/null || true; } |
+    awk '{ sub(/-[0-9]+$/, "", $1); n[$1]++ } END { for (q in n) printf "    jobs waiting for %s: %d\n", q, n[q] }'
 
   say "Drivers and services"
   for pkg in cups printer-driver-all printer-driver-hpcups ipp-usb sane-utils sane-airscan libsane-hpaio hplip-data; do
@@ -1198,6 +1860,15 @@ diagnose() {
     line=$(systemctl is-active "$svc" 2>/dev/null || true)
     info "service $svc: ${line:-unknown}"
   done
+
+  say "Auto detect"
+  if [[ -f $HOTPLUG_RULE && -f $HOTPLUG_UNIT && -f $INSTALLER_COPY ]]; then
+    info "On, with installer $(sed -n 's/^VERSION=//p' "$INSTALLER_COPY" | head -n 1). Its last messages:"
+    out=$(journalctl -u "$APP-hotplug@*" -n 25 --no-pager -o cat 2>/dev/null || true)
+    hide_serials <<<"${out:-(none)}" | sed -e '/^$/d' -e 's/^/    /'
+  else
+    info "Off"
+  fi
 
   say "Scanners  (scanimage -L, as the web app's user)"
   if command -v scanimage >/dev/null; then
@@ -1217,31 +1888,45 @@ diagnose() {
   if [[ -n $out ]]; then sed 's/^/    /' <<<"$out"; else info "(nothing, or this system does not let this script read them)"; fi
 
   say "In short"
-  hay=$(norm_model "$cups_usb")
-  qhay=$(norm_model "$({ LC_ALL=C lpstat -v; LC_ALL=C lpstat -l -p; } 2>/dev/null || true)")
-  while IFS=$'\x1f' read -r path ids maker model ifs; do
+  while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
     [[ -n $path ]] || continue
-    seen=1; key=$(norm_model "$model")
-    if [[ -n $key && $hay == *"$key"* ]]; then
-      if [[ $qhay == *"$key"* ]]; then
-        info "${maker:+$maker }${model}: the kernel sees it, CUPS lists it and it is set up."
+    seen=1
+    if [[ -n $queue ]]; then
+      line=$(queue_description "$queue")
+      if [[ $answers == no ]]; then
+        info "${line:-$name}: set up, but it does not answer. Switch it off, wait 10 seconds and switch it on again."
+        info "    If that does not help or it happens again, try another USB cable or port."
       else
-        info "${maker:+$maker }${model}: the kernel sees it and CUPS lists it, but it is not set up yet. Run: sudo bash install.sh"
+        info "${line:-$name}: connected and set up."
       fi
+    elif [[ $answers == no && -z $uri ]]; then
+      info "$name: plugged in, but it does not answer. Switch it off, wait 10 seconds, switch it on, wait until its lights"
+      info "    stop blinking and run this again; plug it straight into the Pi with a short cable, or try another USB port."
     else
-      info "${maker:+$maker }${model:-(no name)} ($ids): the kernel sees it, but CUPS does not list it. Switch the printer off,"
-      info "    wait 10 seconds, switch it on, wait until its lights stop blinking, and run this again; plug it straight"
-      info "    into the Pi with a short cable, or try another USB port."
-      if [[ -n $key && $qhay == *"$key"* ]]; then info "    (A queue for it exists, but the printer does not answer.)"; fi
+      info "$name: connected, but not set up yet. Run: $(rerun)"
     fi
-  done < <(usb_printers_seen)
+  done <<<"$found"
+  if (( hung )); then
+    info "While a printer does not answer, CUPS' own search may find no printer at all, and every job on the other USB"
+    info "printers starts up to half a minute late. Setting up printers with this script works all the same."
+  fi
   (( seen )) || info "The kernel sees no USB printer. Check that it is switched on and its USB cable is plugged into the Pi."
+  if [[ $(systemctl is-active "$APP" 2>/dev/null || true) != active && -f /etc/systemd/system/$APP.service ]]; then
+    info "The web page is not running. Start it: sudo systemctl start $APP"
+  fi
   info ""
   info "Nothing was changed. If you ask someone for help, send them this text: it has no passwords."
 }
 
+# Is the port taken by our own web page, from an earlier run?
+own_port() {  # own_port <port>
+  systemctl is-active --quiet "$APP" 2>/dev/null &&
+    [[ " $(systemctl show -p Environment --value "$APP" 2>/dev/null) " == *" PORT=$1 "* ]]
+}
+
 main() {
   local args=("$@")  # kept for the sudo re-exec below; the parser consumes $@
+  if [[ ${0##*/} == usb-wifi-print-installer.* && -f $0 ]]; then trap 'rm -f -- "$0"' EXIT; fi  # see the top of this file
   while [[ $# -gt 0 ]]; do
     case $1 in
       --office) OFFICE=1 ;;
@@ -1254,6 +1939,8 @@ main() {
           die "--label-printer needs tspl, zpl or epl (not '$LABEL_LANGUAGE')" ;;
       -y|--yes) ASSUME_YES=1 ;;
       --diagnose) DIAGNOSE=1 ;;
+      --no-auto-detect) AUTO_DETECT=0 ;;
+      --hotplug) HOTPLUG=1 ;;  # not for people: auto detect runs this
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
@@ -1263,26 +1950,28 @@ main() {
 
   if ! [[ $PORT =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then die "invalid port: $PORT"; fi
   if [[ $EUID -ne 0 ]]; then
-    # Piped from curl there is no file to re-run with sudo: the pipe has to end in "sudo bash".
     if [[ ! -f $0 ]] || ! command -v sudo >/dev/null; then die "run this as root: sudo bash install.sh (from curl: ... | sudo bash)"; fi
     exec sudo bash "$0" ${args[@]+"${args[@]}"}
   fi
   if (( DIAGNOSE )); then diagnose; exit 0; fi
   command -v apt-get >/dev/null || die "this installer needs a Debian-based system (Raspberry Pi OS, Debian, Ubuntu)"
+  if (( HOTPLUG )); then hotplug; exit 0; fi
   confirm
+  take_lock
 
-  # Fail early (before the long downloads) if the web port is taken. Our own service from an
-  # earlier run is stopped first so a re-run does not trip over itself.
-  systemctl stop "$APP" 2>/dev/null || true
-  if port_in_use "$PORT"; then
-    die "port $PORT is already used by another program. Pick a free one: sudo bash install.sh --port 9100"
+  # Fail early (before the long downloads) if another program has the web port. The web page of an
+  # earlier installation keeps running until it is replaced below.
+  if port_in_use "$PORT" && ! own_port "$PORT"; then
+    die "port $PORT is already used by another program. Pick a free one: $(rerun --port 9100)"
   fi
 
   install_packages
   start_cups
-  printer_ok=1; setup_printers || printer_ok=0
+  install_app        # before the printers: the page is there even if a printer makes trouble
+  setup_auto_detect
+  local printer_ok=1
+  setup_printers || printer_ok=0
   share_printers
-  install_app
   setup_scanner
 
   say "Done"
@@ -1315,25 +2004,36 @@ main() {
   (( printer_ok )) || warn "No printer is set up yet, so printing will not work until it is (see above)."
 }
 
-# ------------------------------------------------------------------ 5. scanning
+# ------------------------------------------------------------------ 6. scanning
 # Lets the "scanner" group open supported USB scanners when they are plugged in, re-announces
 # the USB devices already plugged in so that happens now without replugging, then checks the
 # scanner as the web app's user sees it.
+# HP all-in-ones (Ink Tank, DeskJet, ...) scan with HP's own SANE driver, "hpaio", which sane-utils
+# does not include. It is small, so it is only added when an HP printer is plugged in.
+add_hp_scanner_driver() {
+  local is_new=0 rc=0
+  if ! command -v scanimage >/dev/null || ! hp_printer_connected || hpaio_installed; then return 0; fi
+  info "An HP printer is connected: installing HP's scanner driver (libsane-hpaio)..."
+  package_installed libsane-hpaio || is_new=1
+  install_optional --no-install-recommends libsane-hpaio hplip-data ||
+    warn "Without it, an HP all-in-one cannot scan."
+  (( is_new )) || return 0
+  # HP's driver talks to the D-Bus system service; where there is none it makes scanimage abort, and
+  # then no scanner works at all. Better no HP scanning than none.
+  timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%d%n' >/dev/null 2>&1 || rc=$?
+  if (( rc >= 124 )); then
+    warn "HP's scanner driver made scanning fail on this system (usually the D-Bus system service is missing), so it was removed again."
+    apt-get purge -y libsane-hpaio >/dev/null 2>&1 || warn "Could not remove it. Run: sudo apt-get purge libsane-hpaio"
+  fi
+}
+
 setup_scanner() {
   say "Setting up scanning"
   if ! command -v scanimage >/dev/null; then
     warn "Scanning is not installed, so the web page will not offer it."
     return 0
   fi
-  # HP all-in-ones (Ink Tank, DeskJet, ...) scan with HP's own SANE driver, "hpaio", which sane-utils
-  # does not include. It is small, so it is only added when an HP printer is plugged in.
-  local hp_added=0 rc=0
-  if hp_printer_connected && ! hpaio_installed; then
-    info "An HP printer is connected: installing HP's scanner driver (libsane-hpaio)..."
-    package_installed libsane-hpaio || hp_added=1
-    install_optional --no-install-recommends libsane-hpaio hplip-data ||
-      warn "Without it, an HP all-in-one cannot scan."
-  fi
+  add_hp_scanner_driver
   # SANE's own rule grants the access with setfacl, which needs the "acl" package; this rule
   # does the same with plain group ownership, so it works without it. HP's own rules do the same
   # for its printers, but only at the moment the printer is plugged in, so the last two lines say it
@@ -1352,14 +2052,7 @@ EOF
   fi
   info "Looking for scanners (takes a few seconds)..."
   local found line
-  found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null) || rc=$?
-  if (( hp_added && rc >= 124 )); then
-    # HP's driver talks to the D-Bus system service; where there is none it makes scanimage abort, and
-    # then no scanner works at all. Better no HP scanning than none.
-    warn "HP's scanner driver made scanning fail on this system (usually the D-Bus system service is missing), so it was removed again."
-    apt-get purge -y libsane-hpaio >/dev/null 2>&1 || warn "Could not remove it. Run: sudo apt-get purge libsane-hpaio"
-    found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null || true)
-  fi
+  found=$(timeout 120 runuser -u "$SERVICE_USER" -- scanimage -f '%v %m  (%d)%n' 2>/dev/null || true)
   if [[ -n $found ]]; then
     while IFS= read -r line; do info "Found scanner: $line"; done <<<"$found"
   elif [[ -n $(timeout 120 scanimage -f '%d%n' 2>/dev/null || true) ]]; then
@@ -1368,7 +2061,7 @@ EOF
   elif hp_printer_connected; then
     info "No scanner found, although an HP printer is connected. That is fine if it cannot scan; if it can,"
     info "check it is switched on, wait a minute and reload the web page, or see what this machine sees with:"
-    info "    sudo bash install.sh --diagnose"
+    info "    $(rerun --diagnose)"
   else
     info "No scanner found. That is fine if your printer cannot scan; otherwise check it is switched on."
   fi
@@ -1577,6 +2270,30 @@ def submit(printer, path, title, copies, pages, sides, color, raw=False):
     if r.returncode != 0 or not m:
         raise RuntimeError((r.stderr or r.stdout).strip() or "lp failed")
     return int(m.group(1))
+
+
+# ------------------------------------------------------------------ new printers
+# install.sh sets up a USB printer, by hand or by itself when one is plugged in, and writes down how that goes.
+SETUP_FILE = os.environ.get("SETUP_FILE") or "/run/usb-wifi-print/setup.json"
+HOTPLUG_RULE = "/etc/udev/rules.d/71-usb-wifi-print-hotplug.rules"  # there while auto detect is on
+USB_DEVICES = "/sys/bus/usb/devices"
+SETUP_SHOWN_FOR = {"ready": 120, "silent": 900}  # seconds; the others as long as they are true
+
+
+def setup_notices():
+    """The USB printers the page has something to say about: being set up, just set up, or why that did not work."""
+    now, notices = time.clock_gettime(time.CLOCK_BOOTTIME), []
+    for usb, entry in read_json(SETUP_FILE).items():
+        try:
+            # The kernel gives a device a new number every time it is plugged in or switched on
+            with open(os.path.join(USB_DEVICES, os.path.basename(usb), "devnum")) as f:
+                connected = f.read().strip() == entry["devnum"]
+            state, age, running = entry["state"], now - entry["time"], os.path.exists("/proc/%d" % entry["pid"])
+            if connected and age < SETUP_SHOWN_FOR.get(state, float("inf")) and (running or state != "working"):
+                notices.append((age, {"name": str(entry["name"]), "state": state, "reason": str(entry["reason"])}))
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return [notice for _, notice in sorted(notices, key=lambda n: n[0])]  # the latest first
 
 
 # ------------------------------------------------------------------ label printers
@@ -2771,7 +3488,8 @@ def api_status():
                       "modes": [[m, MODE_LABELS[m]] for m in ((s["options"] or {}).get("modes") or [])],
                       "dpis": (s["options"] or {}).get("dpis") or []} for s in scanners["list"]],
     }
-    return jsonify(printers=plist, jobs=jobs, types=sorted(ALLOWED_TYPES), label_types=sorted(LABEL_TYPES),
+    return jsonify(printers=plist, setup=setup_notices(), auto_detect=os.path.exists(HOTPLUG_RULE),
+                   jobs=jobs, types=sorted(ALLOWED_TYPES), label_types=sorted(LABEL_TYPES),
                    office=bool(SOFFICE), max_mb=MAX_UPLOAD_MB, scan=scan, host=socket.gethostname())
 
 
@@ -3242,8 +3960,8 @@ __APP_PY__
         <span class="card-meta" id="printer-count"></span>
       </div>
       <div class="printer-grid" id="printers" role="radiogroup" aria-labelledby="printers-title"></div>
-      <p class="empty" id="no-printers" hidden>No printer is set up yet. Plug the printer into the Raspberry Pi,
-        switch it on and run the installer again.</p>
+      <p class="empty" id="no-printers" hidden></p>
+      <div id="setup" aria-live="polite"></div>
     </section>
 
     <section class="card" aria-labelledby="print-title">
@@ -3519,6 +4237,29 @@ function renderPrinters(list) {
     $("printers").innerHTML = printers.map(printerCard).join("");
   }
   showSelection();
+}
+
+// New printers: being set up, just set up, or why that did not work
+let setupSig = "";
+const SETUP_TEXTS = {
+  working: n => [`Setting up ${n.name}… This can take a few minutes if its driver has to be downloaded first.`, ""],
+  ready: n => [`${n.name} is ready.`, "ok"],
+  failed: n => [`${n.name} is connected but could not be set up.${n.reason ? " " + n.reason : ""}`, "bad"],
+  silent: n => [`${n.name} does not answer, so it cannot print. Switch it off, wait 10 seconds and switch it on again. If that does not help, try another USB cable or port.`, "bad"],
+};
+
+function renderSetup(list, autoDetect) {
+  $("no-printers").textContent = "No printer is set up yet. Plug the printer into the Raspberry Pi and switch it on" +
+    (autoDetect ? "; it is then set up by itself." : ", then run the installer again.");
+  if (list.some(n => n.state === "working" || n.state === "failed")) $("no-printers").hidden = true;  // the notice says more
+  const sig = JSON.stringify(list);
+  if (sig === setupSig) return;  // so that screen readers do not read it out again
+  setupSig = sig;
+  $("setup").replaceChildren(...list.filter(n => SETUP_TEXTS[n.state]).map(n => {
+    const el = document.createElement("div");
+    setNotice(el, ...SETUP_TEXTS[n.state](n));
+    return el;
+  }));
 }
 
 function showSelection() {
@@ -4146,6 +4887,7 @@ async function refresh() {
   maxMb = s.max_mb;
   fileTypes = {paper: s.types, label: s.label_types || s.types, office: s.office};
   renderPrinters(s.printers);
+  renderSetup(s.setup || [], s.auto_detect);
   renderJobs(s.jobs);
   renderShare();
   if (s.scan) renderScan(s.scan);
