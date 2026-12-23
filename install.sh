@@ -42,7 +42,7 @@ if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-prin
 fi
 
 APP=usb-wifi-print
-VERSION=2026-12-23.1
+VERSION=2026-12-23.2
 SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
 INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
@@ -56,6 +56,11 @@ LOCK_FILE=/run/$APP.lock
 SETUP_STATUS=/run/$APP/setup.json  # printers being set up, or that could not be; read by the web app
 LABELS_FILE=$STATE_DIR/labels.json  # the label printers (queue -> language, resolution); read by the web app
 LABEL_SUPPORT_CHECKED=0
+LABEL_BACKEND=/usr/lib/cups/backend/usb-label     # what CUPS sends the jobs for label printers with, see write_label_backend
+LABEL_BACKEND_READY=0
+LABEL_JOBS=/var/lib/$APP-labels                   # its notes about each job; read by the web app
+LABEL_QUIRKS=/usr/share/cups/usb/$APP.usb-quirks  # keeps CUPS' own USB backend away from label printers
+PRINTERS_CONF=/etc/cups/printers.conf
 PORT=9080
 OFFICE=0
 RESET_PRINTER=0
@@ -489,9 +494,9 @@ wait_for_cups() {
 # The address it gives a printer is the one CUPS' own USB backend uses for it.
 #
 # Prints one line per printer that is connected, fields separated by US (\x1f; not tabs, which `read` merges):
-#   bus path, USB id, "usb", "ipp" (IPP over USB) or "usb+ipp", whether it answered ("yes", "no", or "?" if it could
-#   not be asked), its CUPS queue if it has one, its address (empty: not known), its IEEE-1284 device id, its make and
-#   model, and a name for messages.
+#   bus path, USB id, "usb", "ipp" (IPP over USB) or "usb+ipp", whether it answered ("yes", "no", "?" if it could not be
+#   asked, or "label" for a label printer that is set up: those are left in peace), its CUPS queue if it has one, its
+#   address (empty: not known), its IEEE-1284 device id, its make and model, and a name for messages.
 usb_printers() {
   command -v python3 >/dev/null || return 0
   timeout 40 python3 -I - "$USB_SYSFS" "$USB_DEVFS" /usr/share/cups/usb \
@@ -531,6 +536,8 @@ def usb_string(path):  # a USB string as CUPS reads it (through libusb): other t
 def special_cases():  # printers CUPS leaves alone ("blacklist") or prints to although they do not say they are printers
     cases = {}
     for path in glob.glob(QUIRKS + "/*"):
+        if os.path.basename(path) == "usb-wifi-print.usb-quirks":  # this script's own: see label_quirks
+            continue
         for line in raw(path).decode("ascii", "replace").splitlines():
             m = re.match(r"0x([0-9a-fA-F]{4})\s+(?:0x([0-9a-fA-F]{4})\s+)?(.*)", line)
             if m and re.search(r"\b(blacklist|vendor-class)\b", m.group(3)):
@@ -697,6 +704,19 @@ def queues():
     return found
 
 
+def label_queue(printer, found, only_one):
+    """The queue of a label printer, by the rules of the backend that prints on it (Printer.find in usb-label)."""
+    for name, uri, _ in found:
+        if uri.startswith("usb-label://"):
+            options = dict(o.partition("=")[::2] for o in uri.partition("?")[2].split("&"))
+            serial = decode(options.get("serial", ""))
+            if options.get("id") == printer["ids"] and (serial == printer["serial"] or
+                                                        only_one and not (serial and printer["serial"])):
+                printer["uri"] = uri
+                return name
+    return ""
+
+
 def queue_for(printer, found, taken):
     """The queue that prints on this printer: by its address, else by its serial number, else by its model."""
     names = {norm(n) for n in (printer["mm"], printer["name"], printer["product"]) if norm(n)}
@@ -745,8 +765,14 @@ def main():
                              maker=usb_string(path + "/manufacturer"), product=usb_string(path + "/product"),
                              serial=usb_string(path + "/serial")))
 
+    found, taken = queues(), set()
+    for p in printers:
+        p["queue"] = label_queue(p, found, sum(q["ids"] == p["ids"] for q in printers) == 1)
+
     def identify(p):
-        if p["classic"]:
+        if p["queue"]:
+            p["answers"] = "label"  # it is not asked: it may be printing, and not all of them take that well
+        elif p["classic"]:
             p["answers"], p["did"] = ask_identity(p["dev"], *p["classic"])
         if not p["did"]:  # what it told the kernel when it was plugged in
             for f in sorted(glob.glob(glob.escape(p["dev"]) + ":*/ieee1284_id")):
@@ -757,7 +783,6 @@ def main():
         t.start()
     for t in threads:
         t.join(ASK_MS / 1000 + 5)
-    found, taken = queues(), set()
     for p in printers:
         values = id_values(p["did"])
         maker, product = p["maker"], p["product"]
@@ -765,11 +790,12 @@ def main():
         if not p["mm"] and product:
             p["mm"] = normalize(product if not maker or product.lower().startswith(maker.lower()) else maker + " " + product)
         # Without an answer and without an id, its address is not known: CUPS makes it from the id.
-        p["uri"] = device_uri(values, maker, product, p["serial"], p["classic"][0]) \
-            if p["classic"] and (p["did"] or p["answers"] == "yes") else ""
+        if not p["queue"]:
+            p["uri"] = device_uri(values, maker, product, p["serial"], p["classic"][0]) \
+                if p["classic"] and (p["did"] or p["answers"] == "yes") else ""
         p["name"] = p["mm"] or "%s printer (USB id %s)" % (vendor_name(p["dev"]) or "USB", p["ids"])
         kind = "+".join(["usb"] * bool(p["classic"]) + ["ipp"] * p["ipp"])
-        line = (p["path"], p["ids"], kind, p["answers"], queue_for(p, found, taken), p["uri"],
+        line = (p["path"], p["ids"], kind, p["answers"], p["queue"] or queue_for(p, found, taken), p["uri"],
                 p["did"].encode("latin-1", "replace").decode("utf-8", "replace"), p["mm"], p["name"])
         print("\x1f".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(field)) for field in line))
     sys.stdout.flush()
@@ -1015,7 +1041,7 @@ usb_queues() {
   { LC_ALL=C lpstat -v 2>/dev/null || true; } | awk '
     /^device for / {
       name = $3; sub(/:$/, "", name); uri = $4
-      if (uri ~ /^usb:\/\// || uri ~ /^ipps?:\/\/(127\.0\.0\.1|localhost):6[0-9][0-9][0-9][0-9]\//)
+      if (uri ~ /^usb(-label)?:\/\// || uri ~ /^ipps?:\/\/(127\.0\.0\.1|localhost):6[0-9][0-9][0-9][0-9]\//)
         printf "%s\037%s\n", name, uri
     }'
 }
@@ -1023,6 +1049,11 @@ usb_queues() {
 queue_at() {  # queue_at <uri>: the queue that prints to this address, if there is one
   usb_queues | uri=$1 awk -F '\037' '$2 == ENVIRON["uri"] && name == "" { name = $1 } END { print name }'
 }
+
+queue_address() {  # queue_address <queue>
+  usb_queues | awk -F '\037' -v queue="$1" '$1 == queue { print $2 }'
+}
+
 queue_description() {  # queue_description <queue>: the name people see, e.g. "Canon MF3010"
   { LC_ALL=C lpstat -l -p "$1" 2>/dev/null || true; } |
     sed -n '/^[[:space:]]*Description: /{s/^[[:space:]]*Description: //p;q}'
@@ -1049,9 +1080,10 @@ ippusb_model() {  # ippusb_model <uri>
 
 add_queue() {  # add_queue <queue> <uri> <description> <lpadmin driver args...>
   local name=$1 uri=$2 desc=$3 err; shift 3
-  # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue.
-  if err=$(lpadmin -p "$name" -E -v "$uri" -D "$desc" "$@" \
-             -o printer-is-shared=true -o printer-error-policy=retry-job 2>&1); then
+  # retry-job: keep jobs and retry when the printer is off/unplugged instead of stopping the queue. (For a label printer
+  # it is another one: see setup_label_printer.)
+  if err=$(lpadmin -p "$name" -E -v "$uri" -D "$desc" -o printer-is-shared=true -o printer-error-policy=retry-job \
+             "$@" 2>&1); then
     return 0
   fi
   info "  $(grep -vi deprecated <<<"$err" | tail -n 1)"
@@ -1177,19 +1209,26 @@ os.replace(tmp, path)
 PY
 }
 
-# Forgets the label printers whose queue no longer exists.
-labels_prune() {  # labels_prune <queue>...: the queues that exist
+# Forgets the label printers whose queue no longer exists, and notes the addresses of the others: with those, the web
+# app can see which of them are switched on.
+labels_sync() {
+  local queues
   [[ -f $LABELS_FILE ]] || return 0
-  python3 -I - "$LABELS_FILE" "$@" <<'PY'
+  queues=$({ LC_ALL=C lpstat -v 2>/dev/null || true; } | sed -n 's/^device for \([^ ]*\): \(.*\)$/\1 \2/p')
+  [[ -n $queues ]] || return 0  # none at all: CUPS may be restarting, so nothing is forgotten
+  python3 -I - "$LABELS_FILE" "$queues" <<'PY'
 import json, os, sys, tempfile
-path, keep = sys.argv[1], set(sys.argv[2:])
+path, queues = sys.argv[1], dict(line.split(" ", 1) for line in sys.argv[2].splitlines())
 try:
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
 except (OSError, ValueError):
     sys.exit(0)
-if isinstance(data, dict) and any(k not in keep for k in data):
-    data = {k: v for k, v in data.items() if k in keep}
+if not isinstance(data, dict):
+    sys.exit(0)
+new = {k: dict(v, address=queues[k]) if isinstance(v, dict) else v for k, v in data.items() if k in queues}
+if new != data:
+    data = new
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".labels-")
     with open(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
@@ -1219,26 +1258,120 @@ ensure_label_support() {
   return 0
 }
 
-# CUPS listens to a printer while it sends a job and for 7 seconds after it, and then gives the printer back to the
-# kernel's driver, which talks to it once more. A label printer has nothing to say, and many do not take all that well:
-# CUPS itself leaves it out for Zebra, Godex, Intermec and others (see /usr/share/cups/usb), but it does not know TSC.
-# Without it there is less that can make the printer hang, and the next job starts 7 seconds sooner.
-LABEL_USB_OPTIONS=(-o usb-unidir-default=true -o usb-no-reattach-default=true)
+# Label printers are printed on through a CUPS backend of this script (see write_label_backend for the reasons). It is
+# installed, or brought up to date, once in a run of this script.
+install_label_backend() {
+  local user
+  if (( LABEL_BACKEND_READY )); then return 0; fi
+  [[ -d ${LABEL_BACKEND%/*} ]] || return 1
+  user=$(cups_user)
+  install -d -m 755 -o "$user" "$LABEL_JOBS" || return 1
+  # a new file, then a rename: a print job may be using the old one at this moment
+  write_label_backend "${LABEL_BACKEND%/*}/.usb-label.new" && chmod 755 "${LABEL_BACKEND%/*}/.usb-label.new" &&
+    mv -f "${LABEL_BACKEND%/*}/.usb-label.new" "$LABEL_BACKEND" || return 1
+  LABEL_BACKEND_READY=1
+}
 
-# The same for the queue of a label printer that an earlier version of this script made, unless somebody chose otherwise.
-label_usb_options() {  # label_usb_options <queue>
-  if LC_ALL=C lpoptions -p "$1" 2>/dev/null | grep -qE '(^| )usb-(unidir|no-reattach)='; then return 0; fi
-  lpadmin -p "$1" "${LABEL_USB_OPTIONS[@]}" 2>/dev/null || true
+cups_user() {  # the user CUPS runs its backends as
+  local user
+  user=$(sed -n 's/^[[:space:]]*User[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' /etc/cups/cups-files.conf 2>/dev/null | tail -n 1)
+  printf '%s' "${user:-lp}"
+}
+
+# The address of a label printer for that backend, made from the one for CUPS' own USB backend: with the USB id, by which
+# it can be found without asking it. Nothing if the backend does not find the printer by it, for example because the
+# kernel does not list the USB devices (some containers).
+label_address() {  # label_address <bus path> <USB id> <usb://...>
+  local name=${3#usb} serial address
+  [[ -n $1 && -n $2 && $3 == usb://* ]] || return 0
+  serial=$(sed -n 's/.*[?&]\(serial=[^&]*\).*/\1\&/p' <<<"$3")
+  name=${name%%\?*}
+  for address in "usb-label$name?${serial}id=$2" "usb-label$name?id=$2"; do
+    if [[ $(runuser -u "$(cups_user)" -- "$LABEL_BACKEND" --find "$address" 2>/dev/null </dev/null) == "$1" ]]; then
+      printf '%s' "$address"
+      return 0
+    fi
+  done
+}
+
+# Where the backend cannot be used, CUPS' own one has to do. It listens to a printer while it sends a job and for 7
+# seconds after it, and then gives the printer back to the kernel's driver, which talks to it once more. A label printer
+# has nothing to say, and many do not take all that well: CUPS itself leaves it out for Zebra, Godex, Intermec and
+# others (see /usr/share/cups/usb), but it does not know TSC.
+LABEL_USB_OPTIONS=(-o usb-unidir-default=true -o usb-no-reattach-default=true)
+# A job that was cut off is not sent again from the start: some of its labels may be printed already.
+LABEL_POLICY=(-o printer-error-policy=abort-job)
+
+# CUPS' own USB backend opens every printer to see which one it is, before each job for any of the printers and in every
+# search for printers. This tells it to leave alone the label printers that do not need it.
+label_quirks() {
+  local queues lines
+  [[ -d ${LABEL_QUIRKS%/*} ]] || return 0
+  queues=$(LC_ALL=C lpstat -v 2>/dev/null || true)
+  [[ $queues == *"device for "* ]] || return 0  # none at all: CUPS may be restarting
+  lines=$(awk '
+    /^device for / {
+      name = $4; sub(/^[^:]*:/, "", name); sub(/\?.*/, "", name)
+      if ($4 ~ /^usb:/) other[name] = 1  # one of the same model that does need it
+      if ($4 ~ /^usb-label:/ && split($4, part, /[?&]id=/) == 2) id[substr(part[2], 1, 9)] = name
+    }
+    END { for (i in id) if (!(id[i] in other)) printf "0x%s 0x%s blacklist\n", substr(i, 1, 4), substr(i, 6, 4) }
+    ' <<<"$queues" | sort)
+  if [[ -z $lines ]]; then rm -f "$LABEL_QUIRKS"; return 0; fi
+  lines="# Written by $APP's install.sh: CUPS prints on these label printers through its backend \"usb-label\"."$'\n'"$lines"
+  [[ $(cat "$LABEL_QUIRKS" 2>/dev/null || true) == "$lines" ]] || printf '%s\n' "$lines" >"$LABEL_QUIRKS"
+}
+
+# The queue of a label printer that an earlier version of this script made goes through CUPS' own USB backend: it gets
+# the address for the other one. If that is not possible (yet, because the printer is switched off), it gets at least
+# the settings above.
+update_label_queue() {  # update_label_queue <queue> [<bus path> <USB id>]
+  local old new policy done_before=${SETUP_STATUS%/*}/updated-$1
+  old=$(queue_address "$1")
+  if [[ $old != usb://* ]] || ! is_label_queue "$1"; then return 0; fi
+  install_label_backend || true
+  new=$(label_address "${2:-}" "${3:-}" "$old")
+  # CUPS writes its file up to half a minute after a change, so this script makes a note of its own
+  if [[ -e $done_before ]]; then policy=abort-job
+  else policy=$(awk -v queue="$1>" '/^</ { here = $2 == queue } here && $1 == "ErrorPolicy" { print $2 }' "$PRINTERS_CONF" 2>/dev/null || true); fi
+  if [[ -z $new && $policy == abort-job ]]; then return 0; fi
+  end_label_jobs "$1" "$policy" || return 0
+  if [[ -n $new ]] && lpadmin -p "$1" -v "$new" "${LABEL_POLICY[@]}" 2>/dev/null; then
+    info "$(queue_description "$1"): from now on, printed labels are not printed again after it was switched off."
+  elif lpadmin -p "$1" "${LABEL_POLICY[@]}" "${LABEL_USB_OPTIONS[@]}" 2>/dev/null; then
+    install -d -m 755 "${done_before%/*}" && : >"$done_before" || true
+  fi
+}
+
+# Changing a queue starts the job that it is printing again, from the first label. So there must be none.
+end_label_jobs() {  # end_label_jobs <queue> <its error policy>
+  local jobs waited=0
+  jobs=$({ LC_ALL=C lpstat -o "$1" 2>/dev/null || true; } | awk '{ print $1 }')
+  [[ -n $jobs ]] || return 0
+  if [[ $2 != abort-job ]]; then  # there may be some that were cut off and wait to be sent again
+    warn "$(queue_description "$1"): cancelled $(wc -l <<<"$jobs") unfinished job(s), which could have printed labels a second time."
+    info "  If labels are missing, print them again from the web page: it can also print only some of them."
+    # shellcheck disable=SC2086  # one argument for each job
+    cancel $jobs 2>/dev/null || true
+  fi
+  while [[ -n $({ LC_ALL=C lpstat -o "$1" 2>/dev/null || true; }) ]]; do
+    (( waited < 60 )) || return 1  # a long job: the next time that the printer is switched on
+    sleep 1
+    waited=$(( waited + 1 ))
+  done
 }
 
 # A label printer: a raw queue, and its entry in labels.json.
-setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model> <language>
-  local uri=$1 did=$2 mm=$3 lang=$4 name dpi head how
+setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model> <language> [<bus path> <USB id>]
+  local uri=$1 did=$2 mm=$3 lang=$4 name dpi head how address
   info "This is a label printer; it is set up so that the web page can print PDFs and images on it."
   ensure_label_support
   read -r dpi head < <(label_defaults "$did" "$mm")
   name=$(queue_name_for "${mm:-Label printer}")
-  if ! add_queue "$name" "$uri" "${mm:-$name}" -m raw "${LABEL_USB_OPTIONS[@]}"; then
+  install_label_backend || true
+  address=$(label_address "${5:-}" "${6:-}" "$uri")
+  if ! { [[ -n $address ]] && add_queue "$name" "$address" "${mm:-$name}" -m raw "${LABEL_POLICY[@]}"; } &&
+     ! add_queue "$name" "$uri" "${mm:-$name}" -m raw "${LABEL_POLICY[@]}" "${LABEL_USB_OPTIONS[@]}"; then
     warn "Could not set up the label printer '${mm:-$uri}'"
     SETUP_REASON="CUPS did not accept it."
     return 1
@@ -1268,13 +1401,13 @@ refresh_label_entry() {  # refresh_label_entry <queue> <device-id> <make-and-mod
 }
 
 # Picks a driver for one USB printer and creates its queue. Returns non-zero if it cannot.
-setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
+setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model> [<bus path> <USB id>]
   local uri=$1 did=$2 mm=$3 ppd name lang _
   info "Found: ${mm:-$uri}"
   lang=$(label_language "$did" "$mm" || true)
   [[ $lang == unknown && -n $LABEL_LANGUAGE ]] && lang=$LABEL_LANGUAGE
   if [[ -n $lang ]]; then  # a label printer has no driver to look for
-    setup_label_printer "$uri" "$did" "$mm" "$lang"
+    setup_label_printer "$uri" "$did" "$mm" "$lang" "${4:-}" "${5:-}"
     return
   fi
   # The printer maker's own driver: HP's comes with the distribution, Canon's from Canon.
@@ -1296,7 +1429,7 @@ setup_usb_printer() {  # setup_usb_printer <uri> <device-id> <make-and-model>
     done
   fi
   if [[ -z $ppd && -n $LABEL_LANGUAGE ]]; then  # --label-printer: what no driver fits is a label printer
-    setup_label_printer "$uri" "$did" "$mm" "$LABEL_LANGUAGE"
+    setup_label_printer "$uri" "$did" "$mm" "$LABEL_LANGUAGE" "${4:-}" "${5:-}"
     return
   fi
   if [[ -z $ppd ]]; then
@@ -1386,13 +1519,14 @@ connect_printers() {
         result[$path]=ready  # done by connect_ipp_printers
       elif [[ -n $queue ]]; then
         already_set_up "$queue" "$mm"
-        refresh_label_entry "$queue" "$did" "$mm"
+        if [[ $answers != label ]] || ! is_label_queue "$queue"; then refresh_label_entry "$queue" "$did" "$mm"; fi
+        update_label_queue "$queue" "$path" "$ids"
         result[$path]=known
       elif [[ $kind == *ipp* ]] && (( ! ipp_failed && SECONDS - start < 30 )) && command -v ipp-usb >/dev/null; then
         waiting=1  # ipp-usb needs a moment to find it
       elif [[ -n $uri ]]; then
         SETUP_REASON=""
-        if setup_usb_printer "$uri" "$did" "$mm" </dev/null; then result[$path]=ready
+        if setup_usb_printer "$uri" "$did" "$mm" "$path" "$ids" </dev/null; then result[$path]=ready
         else result[$path]=${SETUP_REASON:-CUPS did not accept it.}; fi
       elif [[ $kind == ipp ]]; then
         warn "$name only speaks IPP over USB, and ipp-usb does not serve it."
@@ -1431,6 +1565,8 @@ connect_printers() {
   # Where the kernel does not list the USB devices (some containers), all there is is what CUPS finds.
   if [[ -z $FOUND_PRINTERS && -z $(usb_sysfs_list) ]]; then ask_cups=2; fi
   if (( ask_cups )); then connect_printers_cups_finds; fi
+  label_quirks
+  labels_sync
   check_answers "$start"
 }
 
@@ -1540,18 +1676,12 @@ setup_printers() {
     udevadm trigger --action=add --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:070104:*' 2>/dev/null || true
   }
 
+  if [[ -e $LABEL_BACKEND ]]; then install_label_backend || true; fi  # it may be from an earlier version
   info "Looking for USB printers (make sure they are plugged in and switched on)..."
   connect_printers
-
-  local -a existing=()
-  while IFS= read -r name; do existing+=("$name"); done < <({ LC_ALL=C lpstat -p 2>/dev/null || true; } |
-                                                            awk '$1 == "printer" { print $2 }')
-  if (( ${#existing[@]} )); then  # none at all: CUPS may be restarting, so nothing is forgotten
-    labels_prune "${existing[@]}"
-    for name in "${existing[@]}"; do
-      if is_label_queue "$name"; then label_usb_options "$name"; fi
-    done
-  fi
+  while IFS=$'\x1f' read -r name uri; do  # those that are switched off now
+    if [[ -n $name ]]; then update_label_queue "$name"; fi
+  done < <(usb_queues)
 
   if ! ensure_default_printer; then
     if [[ -f $HOTPLUG_RULE ]]; then warn "No USB printer was set up. Plug it in and switch it on: it is then set up by itself."
@@ -1746,13 +1876,27 @@ keep_installer_copy() {
 # What systemd runs (install.sh --hotplug) when a USB printer was plugged in or switched on. Its messages are in the
 # system log: journalctl -u "usb-wifi-print-hotplug@*"
 hotplug() {
+  local before
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1  # no questions, and no restarts of other services
   take_lock
   wait_for_cups
-  # "|| true": as in the installer, a step that fails does not end the others
-  connect_printers || true
-  ensure_default_printer || true
-  add_hp_scanner_driver || true
+  for _ in 1 2 3; do
+    before=$(usb_connections)
+    # "|| true": as in the installer, a step that fails does not end the others
+    connect_printers || true
+    ensure_default_printer || true
+    add_hp_scanner_driver || true
+    # systemd does not start this a second time while it runs. So was a printer switched on meanwhile?
+    [[ -n $(usb_connections | grep -vxF -f <(printf '%s\n' "$before") || true) ]] || break
+  done
+}
+
+# The connected USB printers, each with its device number: a new one every time that it is switched on.
+usb_connections() {
+  local path _
+  while IFS=$'\037' read -r path _; do
+    printf '%s %s\n' "$path" "$(sysfs_text "$USB_SYSFS/$path/devnum")"
+  done < <(usb_printers_seen)
 }
 
 # The queues with a job that CUPS cannot send because it does not find the printer. (CUPS says so in the language of
@@ -1787,7 +1931,7 @@ watch_printers() {
     queues=$(waiting_queues)
     if [[ -z $queues && ${#resets[@]} -eq 0 ]]; then silent=(); continue; fi
     while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
-      [[ -n $path && $kind == *usb* ]] || continue
+      [[ -n $path && $kind == *usb* && $answers != label ]] || continue  # a label printer may be printing: never reset one
       if [[ -n $queue ]]; then name=$(queue_description "$queue"); name=${name:-$queue}; fi
       if [[ -z $queues ]] || { [[ -n $queue ]] && ! grep -qxF -- "$queue" <<<"$queues"; }; then
         # no job waits for this one, or not any more
@@ -1945,7 +2089,12 @@ diagnose() {
   found=$(usb_printers)
   while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
     [[ -n $path ]] || continue
-    case $answers in yes) line="answers" ;; no) line="DOES NOT ANSWER"; hung=1 ;; *) line="could not be asked" ;; esac
+    case $answers in
+      yes) line="answers" ;;
+      no) line="DOES NOT ANSWER"; hung=1 ;;
+      label) line="connected (a label printer: not asked, because it may be printing)" ;;
+      *) line="could not be asked" ;;
+    esac
     if [[ $kind == *ipp* ]]; then line+=", speaks IPP over USB"; fi
     info "$path  $name: $line, $([[ -n $queue ]] && echo "set up as $queue" || echo "not set up")"
     if [[ -n $uri ]]; then info "    address: $(hide_serials <<<"$uri")"; fi
@@ -1959,6 +2108,7 @@ diagnose() {
     out=$(cups_usb_devices | cut -d $'\x1f' -f 1)
     if [[ -n $out ]]; then hide_serials <<<"$out" | sed 's/^/    /'; else info "(none)"; fi
     info "The search took $((SECONDS - start)) seconds."
+    if [[ -e $LABEL_QUIRKS ]]; then info "(It leaves out the label printers on purpose: they have their own way to print.)"; fi
   else
     info "(CUPS is not running or not installed)"
   fi
@@ -1968,6 +2118,21 @@ diagnose() {
   { LC_ALL=C lpstat -p -d 2>&1 || true; } | sed 's/^/    /'
   { LC_ALL=C lpstat -o 2>/dev/null || true; } |
     awk '{ sub(/-[0-9]+$/, "", $1); n[$1]++ } END { for (q in n) printf "    jobs waiting for %s: %d\n", q, n[q] }'
+
+  if [[ -d $LABEL_JOBS ]]; then
+    say "The last jobs for label printers  (how many of their labels the printer was given)"
+    out=$(python3 -I - "$LABEL_JOBS" <<'PY' 2>/dev/null || true
+import glob, json, os, sys, time
+files = sorted(glob.glob(sys.argv[1] + "/[0-9]*.json"), key=os.path.getmtime)[-10:]
+for path in files:
+    with open(path, encoding="utf-8") as f:
+        job = json.load(f)
+    print("job %s: %s, %s of %s labels, %s" % (job["job"], job["state"], job["sent"], job["labels"] or "?",
+                                              time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(job["time"]))))
+PY
+)
+    sed 's/^/    /' <<<"${out:-(none)}"
+  fi
 
   say "Drivers and services"
   for pkg in cups printer-driver-all printer-driver-hpcups ipp-usb sane-utils sane-airscan libsane-hpaio hplip-data; do
@@ -2187,6 +2352,481 @@ EOF
   fi
 }
 
+# ------------------------------------------------------------------ the CUPS backend for label printers
+write_label_backend() {  # write_label_backend <file>
+  cat >"$1" <<'__USB_LABEL_PY__'
+#!/usr/bin/python3 -I
+"""CUPS backend for USB label printers, installed by usb-wifi-print's install.sh as "usb-label".
+
+CUPS' own USB backend is made for paper printers. When a label printer is switched off during a job, CUPS sends the
+whole job again some minutes later, and the labels that were already printed come out a second time. It also asks the
+printer who it is before every job, which not every label printer takes well while it is busy.
+
+This one looks the printer up in /sys, asks it nothing, and only hands over the data. It counts the labels and never
+sends one twice:
+- While the printer is switched off, a job waits for it.
+- When the printer is switched off after the first labels, the job ends there. The printer has forgotten what it had
+  not printed yet, so only the labels show how far it got: which ones to print again is for people to say.
+- When only CUPS was restarted, the job goes on with the next label. (Ubuntu does that at night.)
+A printer that has got half a picture takes whatever comes next for the other half. So a cancelled job ends between two
+labels, and if one ended in the middle, because CUPS kills this program without a warning when it is restarted, the
+next start begins with something that completes any picture, and does not print it.
+
+What became of each job is kept in RECORDS, for the next start of this program and for the web page.
+"""
+import bisect
+import ctypes
+import errno
+import glob
+import json
+import mmap
+import os
+import re
+import select
+import signal
+import sys
+import tempfile
+import time
+import zlib
+from urllib.parse import unquote
+
+SYSFS = "/sys/bus/usb/devices"
+DEVFS = "/dev/bus/usb"
+RECORDS = "/var/lib/usb-wifi-print-labels"
+KEEP_RECORDS = 200
+DONE, FAILED, CANCEL = 0, 1, 5  # for CUPS: the job is done, it failed, or it is cancelled and must not be sent again
+CHUNK = 16384
+START_UP = 5     # seconds a printer gets after it was switched on
+STALLED = 20     # after this many seconds without taking data, somebody should look at the printer
+LAST_WORDS = 20  # seconds a cancelled job may take to end properly (CUPS kills it after 30)
+TRIES = 5        # how often to go on after an error of a connection that is still there
+
+# The commands that print a label, and the one that clears what was not printed
+TSPL = re.compile(rb"PRINT[ \t]+\d+(?:[ \t]*,[ \t]*\d+)?[ \t]*(?:\r\n|\r|\n|\Z)"), "CLS"
+ZPL = re.compile(rb"\^XZ(?:\r\n|\n)?"), ""  # each label begins anew with ^XA
+EPL = re.compile(rb"P\d+(?:,\d+)?[ \t]*(?:\r\n|\r|\n|\Z)"), "N"
+# How the files begin that people send to a label printer by mistake: PDF, PostScript, pictures, office files, and
+# what drivers for paper printers produce. To a label printer they are megabytes of nonsense.
+NOT_FOR_LABELS = (b"%PDF", b"%!", b"\xff\xd8\xff", b"\x89PNG", b"PK\x03\x04", b"RaS", b"UNIRAST", b"\x1b%-12345X", b"\x1bE")
+
+# The web page knows how these begin (see get_printers in app.py)
+SWITCHED_OFF = "The label printer is switched off or not connected."
+TAKES_NOTHING = "The label printer takes no data."
+
+cancelled = None  # when CUPS told this program to stop
+last_said = None
+
+
+class Lost(Exception):
+    """The connection to the printer broke."""
+
+
+def stop(*_):
+    global cancelled
+    cancelled = cancelled or time.monotonic()
+
+
+def tell(kind, text):
+    try:
+        sys.stderr.write("%s: %s\n" % (kind, text))
+        sys.stderr.flush()
+    except OSError:  # CUPS itself is gone
+        pass
+
+
+def say(text, kind="INFO"):  # what CUPS shows as the printer's message; after the job, too, if it is an ERROR
+    global last_said
+    if text != last_said:
+        last_said = text
+        tell(kind, text)
+
+
+# ---------------------------------------------------------------- the job
+def find_labels(data):
+    """Where the command begins and ends that prints each label, and the command of that language that clears one."""
+    for language in (TSPL, ZPL, EPL):
+        command, clear = language
+        found = [m.span() for m in command.finditer(data)
+                 if language is ZPL or m.start() == 0 or data[m.start() - 1] in b"\r\n"]
+        if found:
+            return found, clear
+    return [], ""
+
+
+class Job:
+    """A print job: its data, where each label in it ends, and how much of it the printer already has."""
+
+    def __init__(self, number, copies, path):
+        if path:
+            f = open(path, "rb")
+        else:  # through a pipe: a compressed file, or several
+            f, copies = tempfile.TemporaryFile(), 1
+            while not cancelled:
+                data = os.read(0, 1 << 20)
+                if not data:
+                    break
+                f.write(data)
+            f.flush()
+        info = os.fstat(f.fileno())
+        self.data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if info.st_size else b""
+        found, self.clear = find_labels(self.data)
+        self.size = len(self.data) * copies
+        self.orders, self.ends = ([n * len(self.data) + span[i] for n in range(copies) for span in found] for i in (0, 1))
+        self.largest = max((end - start for start, end in zip([0] + self.ends, self.ends)), default=0)  # label, in bytes
+        self.path = os.path.join(records_folder(), "%d.json" % number)
+        self.synced = 0.0
+        # The same number can come up again for another job (when CUPS is installed anew), but not with the same "file".
+        # "begun": something may have been printed, so the job is never sent from the start again. "at": where to go on.
+        self.state = {"job": number, "file": [info.st_size, info.st_mtime_ns if path else zlib.crc32(self.data)],
+                      "state": "waiting", "labels": len(self.ends), "sent": 0, "at": 0, "begun": False, "connection": ""}
+
+    def load(self):
+        """What another start of this program has done with this job, if that is more than this one knows."""
+        found = read_json(self.path)
+        if found.get("file") == self.state["file"] and found.keys() >= self.state.keys():
+            if (found["at"], found["begun"]) >= (self.state["at"], self.state["begun"]):
+                self.state = {key: found[key] for key in self.state}
+        return self.state
+
+    def save(self, important=True, **changes):
+        """Makes a note of it. What is not important may get lost in a power cut: that spares the SD card."""
+        self.state.update(changes)
+        important = important or time.monotonic() - self.synced > 2
+        write_json(self.path, dict(self.state, time=int(time.time())), important)
+        if important:
+            self.synced = time.monotonic()
+
+    def piece(self, pos):
+        """The next data to hand over, and the number of the label if this is the command that prints one, or 0. None if
+        it does not belong to a label: what comes after the last one, or commands that this program does not know."""
+        n, start = bisect.bisect_right(self.ends, pos), pos % len(self.data)
+        if n == len(self.ends):
+            return self.data[start:start + CHUNK], None
+        if pos < self.orders[n]:
+            return self.data[start:start + min(CHUNK, self.orders[n] - pos)], 0
+        return self.data[start:start + self.ends[n] - pos], n + 1
+
+    def cut_off(self, what="The label printer was switched off"):
+        """The printer has some of the labels already, and the job cannot go on."""
+        sent, labels = self.state["sent"], self.state["labels"]
+        if labels and sent == labels:
+            self.save(state="done")
+            return DONE
+        self.save(state="stopped")
+        say(what + (" when it had %d of %d labels. The rest was not printed." % (sent, labels) if sent else
+                    " during this job. It is not sent again by itself."), "ERROR")
+        return CANCEL
+
+
+# ---------------------------------------------------------------- the notes on disk
+def records_folder():
+    for folder in (RECORDS, os.environ.get("CUPS_CACHEDIR", "")):
+        if folder and os.access(folder, os.W_OK | os.X_OK):
+            return folder
+    return tempfile.gettempdir()
+
+
+def read_json(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def write_json(path, data, important=True):
+    """Writes the file; an important one so that it is there, and complete, also after a power cut."""
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".label-")
+        with open(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+            if important:
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+        if important:
+            folder = os.open(os.path.dirname(path), os.O_RDONLY)
+            os.fsync(folder)
+            os.close(folder)
+    except OSError as e:
+        tell("DEBUG", "cannot write %s: %s" % (path, e))
+
+
+def forget_old_records():
+    try:
+        with os.scandir(records_folder()) as entries:
+            files = sorted((e.stat().st_mtime, e.path) for e in entries if re.fullmatch(r"\d+\.json|\.label-.*", e.name))
+        for _, path in files[:-KEEP_RECORDS]:
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- the printer
+class Urb(ctypes.Structure):  # struct usbdevfs_urb
+    _fields_ = [("type", ctypes.c_ubyte), ("endpoint", ctypes.c_ubyte), ("status", ctypes.c_int),
+                ("flags", ctypes.c_uint), ("buffer", ctypes.c_char_p), ("buffer_length", ctypes.c_int),
+                ("actual_length", ctypes.c_int), ("start_frame", ctypes.c_int), ("number_of_packets", ctypes.c_int),
+                ("error_count", ctypes.c_int), ("signr", ctypes.c_uint), ("usercontext", ctypes.c_void_p)]
+
+
+class Claim(ctypes.Structure):  # struct usbdevfs_disconnect_claim
+    _fields_ = [("interface", ctypes.c_uint), ("flags", ctypes.c_uint), ("driver", ctypes.c_char * 256)]
+
+
+def request(direction, number, argument=None):  # the number of an ioctl of linux/usbdevice_fs.h
+    return direction << 30 | (ctypes.sizeof(argument) if argument else 0) << 16 | ord("U") << 8 | number
+
+
+SUBMIT_URB = request(2, 10, Urb)
+DISCARD_URB = request(0, 11)
+REAP_URB = request(1, 13, ctypes.c_void_p)  # USBDEVFS_REAPURBNDELAY
+CLEAR_HALT = request(2, 21, ctypes.c_uint)
+DISCONNECT_CLAIM = request(2, 27, Claim)
+BULK, EXCEPT_DRIVER = 3, 2
+
+libc = ctypes.CDLL(None, use_errno=True)
+libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+
+
+def read(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def usb_string(path):  # as CUPS reads it, so as it is in the address of a queue: other than ASCII becomes "?"
+    data = read(path)
+    units = (data[:-1] if data.endswith(b"\n") else data).decode("utf-8", "replace").encode("utf-16-le")
+    return "".join(chr(lo) if lo < 128 and not hi else "?" for lo, hi in zip(units[::2], units[1::2]))
+
+
+class Printer:
+    """The printer that an address such as usb-label://TSC/TE244?serial=1234&id=1203:0272 stands for."""
+
+    def __init__(self, uri):
+        options = dict(o.partition("=")[::2] for o in uri.partition("?")[2].split("&"))
+        self.ids, self.serial = options.get("id", "").lower(), unquote(options.get("serial", ""))
+        self.dev, self.number, self.connection = "", (0, 0), ""  # the connection is another one after every switching on
+        self.note = os.path.join(records_folder(), "unfinished-%08x.json" % zlib.crc32(uri.encode()))
+        self.fd = self.endpoint = None
+
+    def find(self):
+        """Looks for it among the devices that are plugged in and switched on."""
+        same_model = []
+        for dev in sorted(glob.glob(SYSFS + "/*")):
+            if b":".join(read("%s/id%s" % (dev, n)).strip().lower() for n in ("Vendor", "Product")) == self.ids.encode():
+                same_model.append((dev, usb_string(dev + "/serial")))
+        found = [dev for dev, serial in same_model if serial == self.serial]
+        if not found and len(same_model) == 1 and not (self.serial and same_model[0][1]):
+            found = [same_model[0][0]]  # there is no serial number to compare, but also no other printer of this model
+        self.dev, self.connection = "", ""
+        try:
+            self.number = tuple(int(read(found[0] + "/" + n)) for n in ("busnum", "devnum"))
+        except (IndexError, ValueError):  # not there, or just being switched off
+            return False
+        self.dev = found[0]
+        boot = read("/proc/sys/kernel/random/boot_id").decode("ascii", "replace").strip()
+        self.connection = "%s-%d-%d" % (boot, *self.number)
+        return True
+
+    def way_in(self):
+        """The interface and the endpoint that take the data, or None."""
+        for path in sorted(glob.glob(glob.escape(self.dev) + ":*")):
+            cls, sub, proto, number = (read(path + "/bInterface" + n).strip()
+                                       for n in ("Class", "SubClass", "Protocol", "Number"))
+            if (cls, sub) == (b"07", b"01") and proto != b"04":  # a printer; 04 is IPP over USB
+                for end in sorted(glob.glob(glob.escape(path) + "/ep_*")):
+                    if (read(end + "/type").strip(), read(end + "/direction").strip()) == (b"Bulk", b"out"):
+                        return int(number, 16), int(read(end + "/bEndpointAddress"), 16)
+        return None
+
+    def age(self):
+        """For how many seconds it has been switched on, if the kernel says so."""
+        try:
+            return int(read(self.dev + "/power/connected_duration")) / 1000
+        except ValueError:
+            return START_UP
+
+    def node(self):
+        return "%s/%03d/%03d" % (DEVFS, *self.number)
+
+    def open(self):
+        """Takes the printer over from the kernel's own driver. Not possible while another program is using it."""
+        way = self.way_in()
+        if not way:
+            raise OSError(errno.ENODEV, "it does not take data at the moment")
+        self.fd = os.open(self.node(), os.O_RDWR | os.O_CLOEXEC)
+        try:
+            self.ioctl(DISCONNECT_CLAIM, Claim(way[0], EXCEPT_DRIVER, b"usbfs"))
+        except OSError:
+            self.close()
+            raise
+        self.endpoint = way[1]
+        self.poll = select.poll()
+        self.poll.register(self.fd, select.POLLOUT)
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def ioctl(self, number, argument):
+        if libc.ioctl(self.fd, number, ctypes.byref(argument)) < 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
+    def finished(self):  # has the last transfer ended? waits half a second for it
+        self.poll.poll(500)
+        try:
+            self.ioctl(REAP_URB, ctypes.c_void_p())
+        except OSError as e:
+            if e.errno == errno.EAGAIN:
+                return False
+            raise
+        return True
+
+    def send(self, data):
+        """Hands over the data and returns how much of it the printer took. That is all of it, however long it takes,
+        unless the job is cancelled and the printer takes nothing."""
+        took, halts, since, given_up = 0, 0, time.monotonic(), False
+        try:
+            while took < len(data) and not given_up:
+                rest = data[took:took + CHUNK]
+                urb = Urb(type=BULK, endpoint=self.endpoint, buffer=rest, buffer_length=len(rest))
+                self.ioctl(SUBMIT_URB, urb)
+                while not self.finished():
+                    now = time.monotonic()
+                    if cancelled and now - cancelled > LAST_WORDS and not given_up:
+                        given_up = True
+                        self.ioctl(DISCARD_URB, urb)
+                    elif now - since > STALLED:
+                        say(TAKES_NOTHING + " Is it out of labels or ribbon, open or paused?")
+                took += urb.actual_length
+                if urb.actual_length:
+                    since = time.monotonic()
+                if urb.status == -errno.EPIPE and halts < 3:  # it wants to be spoken to anew
+                    halts += 1
+                    self.ioctl(CLEAR_HALT, ctypes.c_uint(self.endpoint))
+                elif urb.status and not given_up:
+                    raise Lost(os.strerror(-urb.status))
+        except OSError as e:
+            raise Lost(e.strerror)
+        return took
+
+
+# ---------------------------------------------------------------- handing over the labels
+def hand_over(job, printer):
+    """Sends the labels that the printer does not have yet."""
+    half = read_json(printer.note)
+    if half:  # As a part of a picture these line ends are as good as anything, and as commands they do nothing
+        data = b"\r\n" * (int(half.get("size", 0)) // 2 + 1) + str(half.get("clear", "")).encode() + b"\r\n"
+        if printer.send(data) < len(data):
+            return DONE
+    if job.ends:
+        write_json(printer.note, {"size": job.largest, "clear": job.clear})
+    state, pos = job.state, job.state["at"]
+    while pos < job.size and not (cancelled and pos == state["at"]):
+        piece, label = job.piece(pos)
+        say("Sending label %d of %d." % (state["sent"] + 1, state["labels"]) if label is not None else "Sending.")
+        if label:  # Noted first: if this program is killed now, the label may be missing, but it is not printed twice
+            job.save(important=not state["begun"], begun=True, state="sending", connection=printer.connection,
+                     sent=label, at=pos + len(piece))
+        elif label is None and not state["begun"]:
+            job.save(begun=True, state="sending", connection=printer.connection)
+        took = printer.send(piece)
+        pos += took
+        if took < len(piece):  # the job is cancelled, and the printer takes nothing
+            return DONE
+        if label is None:
+            job.save(important=False, at=pos)
+    if os.path.exists(printer.note):
+        os.unlink(printer.note)
+    if pos == job.size:
+        job.save(state="done")
+        say("Print file sent.")
+    return DONE
+
+
+def run(job, printer):
+    """Waits for the printer, as often and as long as needed, and sends the job."""
+    errors, offline, came_back = 0, False, 0.0
+    if job.load()["state"] == "waiting":  # for the web page: this job has come up, but nothing was printed
+        job.save(important=False)
+    while True:
+        here, ready = printer.find(), False
+        if not here:
+            came_back = time.monotonic()
+        elif printer.age() < START_UP or time.monotonic() - came_back < START_UP:
+            say("The label printer was just switched on.")
+        else:
+            try:
+                printer.open()
+                ready = True
+            except OSError as e:  # everything else: it is just being switched on or off
+                if e.errno == errno.EBUSY:
+                    say("Another program is using the label printer.")
+                elif e.errno in (errno.EACCES, errno.EPERM):
+                    say("This system does not let CUPS use the label printer.")
+        # Only now, because CUPS may have crashed and left another copy of this program at work on the same job
+        state = job.load()
+        if state["state"] == "done":
+            return DONE
+        if state["begun"] and printer.connection != state["connection"]:
+            return job.cut_off()
+        if cancelled:
+            return DONE
+        if here == offline:
+            offline = not here
+            tell("STATE", ("+" if offline else "-") + "offline-report")
+        if offline:
+            say(SWITCHED_OFF + " This job is printed when it is switched on.")
+        if ready:
+            before = state["sent"], state["at"]
+            try:
+                return hand_over(job, printer)
+            except Lost as e:
+                tell("DEBUG", "the connection to the label printer broke: %s" % e)
+                errors = errors + 1 if before == (job.state["sent"], job.state["at"]) else 1
+                if errors > TRIES:  # try another cable or port
+                    return job.cut_off("The USB connection to the label printer broke (%s)" % e)
+        printer.close()
+        time.sleep(0.5)
+
+
+def main(args):
+    if len(args) == 2 and args[0] == "--find":  # for install.sh: the device that this address stands for
+        printer = Printer(args[1])
+        if not (printer.find() and printer.way_in() and os.access(printer.node(), os.R_OK | os.W_OK)):
+            return 1
+        print(os.path.basename(printer.dev))
+        return 0
+    if len(args) not in (5, 6):  # CUPS asks which printers there are: install.sh sets them up
+        return DONE
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        forget_old_records()
+        job = Job(int(args[0]), max(int(args[3]), 1), args[5] if len(args) == 6 else "")
+        if cancelled or not job.size:
+            return DONE
+        if not job.ends and job.data[:16].startswith(NOT_FOR_LABELS):
+            say("This is a label printer. It cannot print this file as it is: print it from the web page.", "ERROR")
+            return CANCEL
+        return run(job, Printer(os.environ["DEVICE_URI"]))
+    except Exception as e:
+        tell("ERROR", "usb-label: %s: %s" % (type(e).__name__, e))
+        return FAILED
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
+__USB_LABEL_PY__
+}
+
 # ------------------------------------------------------------------ the web app itself
 # Written to $INSTALL_DIR on every run. To change the app, edit the text between the markers.
 write_app() {
@@ -2216,6 +2856,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from urllib.parse import unquote
 
 from flask import Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
@@ -2251,11 +2892,15 @@ DETAILS_TTL = 60  # seconds a printer's abilities are cached; they only change w
 
 # Progress messages from the print filters. Worth showing while a printer is busy, but not as
 # the "last message" of an idle printer (only real problems are, e.g. "universal filter failed").
-ROUTINE_MESSAGE = re.compile(r"exited with no errors|^ready to print|^sending data|^waiting for|^connected to|"
-                             r"^printing page|^rendering|completed", re.I)
+ROUTINE_MESSAGE = re.compile(r"exited with no errors|^ready to print|^sending|^waiting for|^connected to|"
+                             r"^printing page|^rendering|completed|^print file sent|"
+                             r"^the label printer (is|takes|was just) |^another program", re.I)
 
 # What CUPS says of a USB printer as long as it cannot find it: it is off or unplugged, or it has stopped answering.
 NOT_FOUND_MESSAGE = "Waiting for printer to become available"
+# And of a label printer (see usb-label, the CUPS backend in install.sh)
+SWITCHED_OFF_MESSAGE = "The label printer is switched off"
+TAKES_NOTHING_MESSAGE = "The label printer takes no data"
 
 # Plain-English versions of the CUPS printer-state-reasons worth telling people about.
 ALERTS = {
@@ -2272,7 +2917,8 @@ ALERTS = {
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = (MAX_UPLOAD_MB + 1) * 1024 * 1024
 
-recent_jobs = deque(maxlen=20)  # newest first: {id, printer, name, copies, time[, cancelled]}
+# newest first: {id, printer, name, copies, time[, cancelled]}, and of label jobs {size, numbers, range_field} for label_job_end
+recent_jobs = deque(maxlen=20)
 office_lock = threading.Lock()  # LibreOffice does not like concurrent runs
 details_cache = {}              # queue name -> (time fetched, {"color": bool, "duplex": bool})
 
@@ -2314,6 +2960,11 @@ def get_printers():
                 continue
             if current["state"] == "printing" and message.startswith(NOT_FOUND_MESSAGE):
                 current.update(state="silent", detail=not_found_advice())
+            elif current["state"] == "printing" and message.startswith(SWITCHED_OFF_MESSAGE):
+                current.update(state="off", detail="A job is waiting for it. Switch it on and check its USB cable: then it prints by itself.")
+            elif current["state"] == "printing" and message.startswith(TAKES_NOTHING_MESSAGE):
+                current.update(state="stuck", detail="Is it out of labels or ribbon, is its cover open, or is it paused? "
+                               "If it is none of these, switch it off, wait 10 seconds and switch it on again.")
             elif current["state"] != "idle":
                 current["detail"] = message  # why it is stopped, or how far the job has got
             elif not ROUTINE_MESSAGE.search(message):
@@ -2447,6 +3098,7 @@ LABEL_MARGIN_MM = 1.0          # kept free around the artwork, since labels shif
 GHOSTSCRIPT = shutil.which("gs")
 MEDIA = ("gap", "mark", "continuous")
 INVERT = bytes(range(255, -1, -1))
+LABEL_JOBS = os.environ.get("LABEL_JOBS") or "/var/lib/usb-wifi-print-labels"  # what became of each job, by usb-label
 
 DEFAULT_LABEL = {
     "width_mm": 100.0, "height_mm": 150.0,  # the common 4 x 6 inch shipping label
@@ -2824,9 +3476,65 @@ def label_pages(path, ext, s, w, h, dpi, tmp, runs=None):
     return [compose(label_content(gray, s, w, h), s, w, h, dpi) for gray in image_pages(path, ext, runs)]
 
 
+# ---- a label printer that is switched off, and jobs that did not get to their end
+def switched_on(address):
+    """Whether the label printer with this address is connected and switched on, by the same rules as usb-label, which
+    prints on it. None if this cannot be said."""
+    if not str(address).startswith("usb-label://") or not os.path.isdir(USB_DEVICES):
+        return None
+    options = dict(o.partition("=")[::2] for o in address.partition("?")[2].split("&"))
+    wanted, serials = unquote(options.get("serial", "")), []
+    for dev in os.listdir(USB_DEVICES):
+        if ":" not in dev and usb_value(dev, "idVendor") + ":" + usb_value(dev, "idProduct") == options.get("id"):
+            serials.append(usb_value(dev, "serial"))
+    return wanted in serials or len(serials) == 1 and not (wanted and serials[0])
+
+
+def usb_value(dev, name):
+    try:
+        with open(os.path.join(USB_DEVICES, dev, name), encoding="utf-8", errors="replace") as f:
+            return re.sub(r"[^\x00-\x7f]", "?", f.read().removesuffix("\n"))
+    except OSError:
+        return ""
+
+
+def label_job_end(job):
+    """How a label job ended that CUPS is done with: (status, what to say about it). One that was cut off is not sent again
+    by itself: the printer forgets what it had not printed yet, so only the labels show where to go on."""
+    record = read_json(os.path.join(LABEL_JOBS, "%d.json" % job["id"]))
+    state, last = record.get("state"), label_number(job.get("numbers") or [], as_int(record.get("sent")))
+    if (record.get("file") or [None])[0] != job["size"] or state not in ("waiting", "sending", "stopped"):
+        return "sent", None  # (another size: an old job that had the same number)
+    if state == "waiting":
+        return "cancelled", "Nothing was printed. A job is also cancelled when the printer stays switched off for 3 hours."
+    status, why = ("stopped", "The printer was switched off or unplugged") if state == "stopped" else ("cancelled", "The job was cancelled")
+    if last:
+        return status, "%s after label %d was sent. Look at the last label that came out, then print the rest with “%s”." % (
+            why, last, job.get("range_field", "Pages"))
+    return status, why + (" during this job" if state == "stopped" else " while it was printing") + \
+        ". Look which labels came out before you print it again."
+
+
+def label_number(numbers, n):
+    """The number of the n-th label in a job that holds these runs of labels, e.g. [(2, 5), (9, 9)]; else None."""
+    if n < 1:
+        return None
+    for first, last in numbers:
+        if n <= last - first + 1:
+            return first + n - 1
+        n -= last - first + 1
+    return None
+
+
 # ---- the printer languages (checked against TSC's TSPL manual and the CUPS label filter)
 def mm_text(value):
     return ("%.2f" % value).rstrip("0").rstrip(".")
+
+
+def no_orders(picture):
+    """TSPL printers obey some commands the moment they arrive: ESC ! R resets the printer, ESC ! . cancels everything,
+    and there are more with ESC ! and ~ !. A picture may hold these characters by chance: one dot less, and it does not."""
+    return picture.replace(b"\x1b!", b"\x1b#").replace(b"~!", b"~#")
 
 
 def tspl_chunks(pages, w, h, s, copies):
@@ -2840,7 +3548,7 @@ def tspl_chunks(pages, w, h, s, copies):
         head.append("DENSITY %d" % s["darkness"])
     yield ("\r\n".join(head) + "\r\n").encode()
     for page in pages:
-        yield b"CLS\r\nBITMAP 0,0,%d,%d,0," % (wbytes, h) + page.tobytes() + b"\r\nPRINT 1,%d\r\n" % copies
+        yield b"CLS\r\nBITMAP 0,0,%d,%d,0," % (wbytes, h) + no_orders(page.tobytes()) + b"\r\nPRINT 1,%d\r\n" % copies
 
 
 def zpl_chunks(pages, w, h, s, copies):
@@ -3304,11 +4012,13 @@ def print_labels(form, uploads):
             upload.save(path)
             try:
                 path, n, count = label_job_file(path, ext, language, s, w, h, dpi, tmp, copies, runs)
+                size = os.path.getsize(path)
                 job_id = submit(name, path, secure_filename(original) or "upload", n, "", None, None, raw=True)
             except (LabelError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                 results.append({"name": original, "ok": False, "error": str(exc)})
                 continue
-        recent_jobs.appendleft({"id": job_id, "printer": name, "name": original, "copies": copies,
+        recent_jobs.appendleft({"id": job_id, "printer": name, "name": original, "copies": copies, "size": size,
+                                "numbers": None if ext in LABEL_COMMAND_TYPES else runs or [(1, count)],
                                 "time": time.strftime("%H:%M:%S")})
         results.append({"name": original, "ok": True, "job": job_id, "labels": count})
     if any(r["ok"] for r in results):
@@ -3316,15 +4026,17 @@ def print_labels(form, uploads):
     return jsonify(results=results)
 
 
-def send_label_chunks(name, chunks, title):
+def send_label_chunks(name, chunks, title, **more):
     """Writes a job to a file piece by piece and hands it to CUPS as raw printer data."""
     with tempfile.TemporaryDirectory(prefix="label-") as tmp:
         path = os.path.join(tmp, "job.prn")
         with open(path, "wb") as f:
             for chunk in chunks:
                 f.write(chunk)
+        size = os.path.getsize(path)
         job_id = submit(name, path, title, 1, "", None, None, raw=True)
-    recent_jobs.appendleft({"id": job_id, "printer": name, "name": title, "copies": 1, "time": time.strftime("%H:%M:%S")})
+    recent_jobs.appendleft({"id": job_id, "printer": name, "name": title, "copies": 1, "size": size, **more,
+                            "time": time.strftime("%H:%M:%S")})
     return job_id
 
 
@@ -3440,12 +4152,13 @@ def api_airline_print():
         art = AirlineArt(v, *canvas_size(s, w, h), dpi)
         if v["serialize"] or v["box"]:  # every label is different: drawn one at a time as they are written
             pages = (placed(lambda cw, ch, k=k: art.render(k), s, w, h, dpi) for k in range(v["first"], v["last"] + 1))
-            each = copies
+            each, numbers = copies, [(v["first"], v["last"])]
         else:  # every label is the same: one picture, which the printer prints as often as needed
             pages = [placed(lambda cw, ch: art.render(v["first"]), s, w, h, dpi)]
-            each = copies * v["count"]
+            each, numbers = copies * v["count"], None
         chunks = label_chunks(language, pages, w, h, s, each)
-        job_id = send_label_chunks(name, chunks, "Airline label %s-%s" % (v["code"], v["awb"]))
+        job_id = send_label_chunks(name, chunks, "Airline label %s-%s" % (v["code"], v["awb"]), numbers=numbers,
+                                   range_field="Print labels from")
     except LabelError as exc:
         return jsonify(error=str(exc)), 400
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -3604,14 +4317,22 @@ def index():
 def api_status():
     printers, default = get_printers()
     labels, saved = read_json(LABELS_FILE), read_json(LABEL_SETTINGS_FILE)
+    for name, p in printers.items():
+        if p["state"] == "idle" and isinstance(labels.get(name), dict) and switched_on(labels[name].get("address")) is False:
+            p.update(state="off", detail=p["detail"] or "What you print now waits until it is switched on.")
     plist = [{"name": name, "info": p["info"], "state": p["state"], "detail": p["detail"],
               "default": name == default, **printer_details(name),
               "label": label_info(labels.get(name), saved.get(name))} for name, p in printers.items()]
     plist.sort(key=lambda p: (not p["default"], p["info"].lower()))  # default first, then by name
-    active = active_job_ids() if printers else set()
-    jobs = [{**j, "printer_info": printers[j["printer"]]["info"] if j["printer"] in printers else j["printer"],
-             "status": "cancelled" if j.get("cancelled") else "printing" if j["id"] in active else "sent"}
-            for j in recent_jobs]
+    recent = list(recent_jobs)  # before the next line, or a job sent meanwhile would seem to be over
+    active = active_job_ids() if printers else {j["id"] for j in recent if "size" in j}  # (none: CUPS is just restarting)
+    jobs = []
+    for j in recent:
+        status, note = ("cancelled", None) if j.get("cancelled") else ("printing", None) if j["id"] in active else \
+            label_job_end(j) if "size" in j else ("sent", None)
+        jobs.append({**{key: j[key] for key in ("id", "printer", "name", "copies", "time")}, "note": note,
+                     "printer_info": printers[j["printer"]]["info"] if j["printer"] in printers else j["printer"],
+                     "status": status})
     maybe_search_scanners()
     scan = {
         "enabled": SCAN_ENABLED,
@@ -4015,10 +4736,12 @@ __APP_PY__
   .job-main { flex: 1; min-width: 0; display: grid; }
   .job-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .job-meta { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-note { margin-top: 4px; color: var(--bad-text); font-size: 13px; line-height: 1.45; }
   .job-side { display: grid; justify-items: end; gap: 2px; }
   .pill { font-size: 12px; font-weight: 600; line-height: 20px; padding: 0 8px; border-radius: 999px; white-space: nowrap; }
   .pill.is-warn { background: var(--warn-soft); color: var(--warn-text); }
   .pill.is-ok { background: var(--ok-soft); color: var(--ok-text); }
+  .pill.is-bad { background: var(--bad-soft); color: var(--bad-text); }
   .pill.is-off { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); line-height: 18px; }
   .empty-line { color: var(--muted); font-size: 14px; }
 
@@ -4308,8 +5031,9 @@ const store = {  // the browser may refuse storage (private mode); everything wo
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
 };
-const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"], silent: ["Not answering", "is-bad"]};
-const JOB_STATES = {printing: ["In queue", "is-warn"], sent: ["Sent", "is-ok"], cancelled: ["Cancelled", "is-off"]};
+const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"], silent: ["Not answering", "is-bad"],
+  off: ["Switched off", "is-off"], stuck: ["Not printing", "is-bad"]};
+const JOB_STATES = {printing: ["In queue", "is-warn"], sent: ["Sent", "is-ok"], cancelled: ["Cancelled", "is-off"], stopped: ["Stopped", "is-bad"]};
 
 let printers = [];
 let selected = store.get("printer");
@@ -4849,7 +5573,8 @@ function renderJobs(jobs) {
     const meta = [j.printer_info, j.time, j.copies > 1 ? j.copies + " copies" : ""].filter(Boolean).join(" · ");
     return `<li class="job"><span class="job-icon">${icon("file")}</span>` +
       `<span class="job-main"><span class="job-name" title="${esc(j.name)}">${esc(j.name)}</span>` +
-      `<span class="job-meta">${esc(meta)}</span></span>` +
+      `<span class="job-meta">${esc(meta)}</span>` +
+      (j.note ? `<span class="job-note">${esc(j.note)}</span>` : "") + `</span>` +
       `<span class="job-side"><span class="pill ${cls}">${label}</span>` +
       (queued ? `<button class="link-btn" data-cancel="${j.id}">Cancel</button>` : "") + `</span></li>`;
   }).join("") : '<li class="empty-line">Nothing printed yet.</li>';

@@ -77,7 +77,7 @@ running meanwhile. The installer keeps a copy of itself, `/opt/usb-wifi-print/in
 
 Open `http://<pi-address>:9080` (the script prints it; `http://<pi-hostname>.local:9080`
 also works on most networks). The page shows every printer as a card with its status
-(Ready, Printing, Needs attention and why, e.g. "Out of paper", or Not answering and what to do):
+(Ready, Printing, Switched off, Needs attention and why, e.g. "Out of paper", or Not answering and what to do):
 
 1. **Pick the printer** (the page remembers your choice).
 2. **Choose files** or drop them on the page.
@@ -135,6 +135,19 @@ upside down, set *Rotate* to 180°. If it runs over two labels or its border is 
 wrong, or the print needs a small *Adjust position* shift (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
 press **Calibrate**: the printer feeds a few labels to measure them (TSPL and ZPL printers; there is
 nothing to calibrate on a continuous roll).
+
+**When the printer is switched off.** Labels that were already sent to the printer are never sent again by themselves:
+
+- *Switched off before you print:* the job waits, and prints when the printer is switched on. (After 3 hours CUPS
+  drops it, and the page says "Cancelled".)
+- *Switched off in the middle of a job:* the job ends there. The printer forgets the labels that it had received but not
+  printed yet, and nobody can tell from outside how many those were. So *Recent jobs* shows the job as **Stopped** and
+  the number of the last label that was sent. Look at the last label that came out, for example number 12, and print
+  the rest: with *Print labels from* `13` for an airline label, or with *Pages* `13-40` for a PDF of 40 labels.
+- *Switched off when everything was sent already:* the page cannot notice that (it says "Sent"). If labels are missing,
+  print them in the same way.
+- *Out of labels or ribbon, cover open, paused:* the page says "Not printing" after 20 seconds, and the job goes on by itself
+  when that is solved.
 
 **Other makes.** A printer that reports TSPL, ZPL or EPL is set up automatically, whatever its
 make. A label printer the installer can only recognise by its maker, without being told its language
@@ -267,9 +280,17 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   and the print are the same picture. The test label and the airline label are drawn by the web app with
   Pillow (text in Liberation Sans, package `fonts-liberation`, with DejaVu as a fallback) and the Code 128 barcode is
   encoded by the app itself; a serialized job is drawn and written one label at a time, so even 1000 labels need
-  little memory. The queue also has two CUPS settings, `usb-unidir` and `usb-no-reattach`: CUPS then only sends to the
-  printer and does not listen to it. CUPS does that by itself for Zebra, Godex and other label printers, because some of
-  them hang otherwise, but it does not know TSC; it also saves 7 seconds after every job.
+  little memory.
+- **Sending to a label printer** is done by a small CUPS backend of its own, `/usr/lib/cups/backend/usb-label`, not by
+  the one that comes with CUPS. That one is made for paper printers: when the printer is switched off in the middle of a
+  job, CUPS sends the *whole* job again some minutes later, so labels come out twice. It also asks the printer who it is
+  before each job, also before jobs for the *other* USB printers, which not every label printer takes well while it
+  prints. `usb-label` finds the printer in the kernel's list by its USB id and serial number, asks it nothing, and counts
+  the labels that it hands over (it knows the print commands of TSPL, ZPL and EPL). It keeps a note about each job in
+  `/var/lib/usb-wifi-print-labels`. When CUPS is restarted in the middle of a job, as Ubuntu does at night to rotate the
+  logs, the job goes on with the next label. It runs as CUPS' unprivileged user `lp`. A file in `/usr/share/cups/usb` tells CUPS to leave
+  these printers alone, so `lpinfo -v` does not list them. Where the kernel does not list the USB devices (some
+  containers), CUPS' own backend is used, with a setting that keeps it from sending a job twice.
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
 - Scanning runs SANE's `scanimage`. The web app's user is in the `scanner` group, which SANE
   allows to open supported USB scanners (a udev rule, `70-usb-wifi-print-scanner.rules`, gives HP
@@ -288,8 +309,8 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
 - Reconnecting: the service `usb-wifi-print-watch` asks CUPS every 10 seconds whether a job is waiting for a USB
   printer that CUPS cannot find. If that printer is connected but does not answer twice in a row, the service resets
   its USB connection, which to the printer is like being unplugged and plugged in again, and CUPS then sends the job. It
-  does that at most twice, then the page asks for the power switch. A printer that answers is never reset. Its messages:
-  `journalctl -u usb-wifi-print-watch`.
+  does that at most twice, then the page asks for the power switch. A printer that answers is never reset, and a label
+  printer is left alone altogether, because it may be printing. Its messages: `journalctl -u usb-wifi-print-watch`.
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
 ## Security
@@ -386,8 +407,18 @@ cannot print then, and because CUPS asks the USB printers one after the other, j
 wait for it as well. If a job is waiting, the Pi tries to reconnect the printer by itself, which takes about a minute
 (not with `--no-auto-detect`). If that does not help, switch the printer off at its power switch, wait 10 seconds and
 switch it on again. Waiting jobs then print by themselves, so there is no need to send them again. Also look at the
-printer's own light: a label printer that is out of labels or ribbon, or that is paused, waits as well. If it keeps
-happening, try another USB cable and another USB port, and unplug the printer while you do not need it.
+printer's own light. If it keeps happening, try another USB cable and another USB port, and unplug the printer while
+you do not need it.
+
+**A label printer prints old labels again after it was switched off and on, or stops answering afterwards.** Update with
+the one-line command (see *Install*): versions before 2026-12-23.2 sent the whole job again, and they asked the printer who
+it is while it was printing. The update cancels label jobs that are still waiting, because they may be half printed; print
+what is missing again. The page now says "Switched off" for a label printer that is off. If it says so although the
+printer is on, the Pi does not see it on USB: check the cable, or try another port.
+
+**A label printer says "Not printing".** It has not taken any data for 20 seconds. Look at its light: labels or ribbon may be
+used up, the cover may be open, or it may be paused. If none of that is the case, switch it off, wait 10 seconds and
+switch it on again; the job then ends, and *Recent jobs* says up to which label it was sent.
 
 **"No driver found for ...".** The installer only picks a driver that matches your exact
 model (a wrong driver prints garbage). Search for yours with
@@ -475,7 +506,8 @@ sudo udevadm control --reload-rules
 sudo systemctl disable --now usb-wifi-print-watch usb-wifi-print
 sudo rm -f /etc/systemd/system/usb-wifi-print.service /etc/systemd/system/usb-wifi-print-watch.service
 sudo rm -f /etc/systemd/system/usb-wifi-print-hotplug@.service
-sudo rm -rf /opt/usb-wifi-print /var/lib/usb-wifi-print
+sudo rm -f /usr/lib/cups/backend/usb-label /usr/share/cups/usb/usb-wifi-print.usb-quirks
+sudo rm -rf /opt/usb-wifi-print /var/lib/usb-wifi-print /var/lib/usb-wifi-print-labels
 sudo systemctl daemon-reload
 sudo userdel usbprint
 lpstat -v                      # lists the printers; remove each with:  sudo lpadmin -x <name>
