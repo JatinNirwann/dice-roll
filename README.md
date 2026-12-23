@@ -501,6 +501,7 @@ web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
 ## Uninstall
 
 ```bash
+lpstat -v                      # lists the printers; remove each with:  sudo lpadmin -x <name>
 sudo rm -f /etc/udev/rules.d/71-usb-wifi-print-hotplug.rules /etc/udev/rules.d/70-usb-wifi-print-scanner.rules
 sudo udevadm control --reload-rules
 sudo systemctl disable --now usb-wifi-print-watch usb-wifi-print
@@ -510,7 +511,6 @@ sudo rm -f /usr/lib/cups/backend/usb-label /usr/share/cups/usb/usb-wifi-print.us
 sudo rm -rf /opt/usb-wifi-print /var/lib/usb-wifi-print /var/lib/usb-wifi-print-labels
 sudo systemctl daemon-reload
 sudo userdel usbprint
-lpstat -v                      # lists the printers; remove each with:  sudo lpadmin -x <name>
 sudo cupsctl --no-share-printers
 ```
 

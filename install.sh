@@ -42,7 +42,7 @@ if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-prin
 fi
 
 APP=usb-wifi-print
-VERSION=2026-12-23.2
+VERSION=2026-12-23.3
 SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
 INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
@@ -1272,6 +1272,21 @@ install_label_backend() {
   LABEL_BACKEND_READY=1
 }
 
+# The backend may be from an earlier version of this script. Or it is missing although a queue needs it, because the files
+# were removed and the queue was not. CUPS stops such a queue, and starts it again only when it is told to. What was
+# printed of its unfinished jobs is not known any more, so they must not be sent.
+refresh_label_backend() {
+  local name uri
+  if [[ -e $LABEL_BACKEND ]]; then install_label_backend || true; fi
+  while IFS=$'\x1f' read -r name uri; do
+    [[ $uri == usb-label://* ]] || continue
+    install_label_backend || return 0
+    if { LC_ALL=C lpstat -l -p "$name" 2>/dev/null || true; } | grep -q "Backend $LABEL_BACKEND does not exist"; then
+      end_label_jobs "$name" "" && cupsenable "$name" 2>/dev/null || true
+    fi
+  done < <(usb_queues)
+}
+
 cups_user() {  # the user CUPS runs its backends as
   local user
   user=$(sed -n 's/^[[:space:]]*User[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' /etc/cups/cups-files.conf 2>/dev/null | tail -n 1)
@@ -1676,7 +1691,7 @@ setup_printers() {
     udevadm trigger --action=add --subsystem-match=usb --property-match='ID_USB_INTERFACES=*:070104:*' 2>/dev/null || true
   }
 
-  if [[ -e $LABEL_BACKEND ]]; then install_label_backend || true; fi  # it may be from an earlier version
+  refresh_label_backend
   info "Looking for USB printers (make sure they are plugged in and switched on)..."
   connect_printers
   while IFS=$'\x1f' read -r name uri; do  # those that are switched off now
