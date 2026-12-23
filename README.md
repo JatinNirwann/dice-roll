@@ -12,7 +12,7 @@ itself**. Afterwards, anyone on the same Wi-Fi can
 
 **Label and barcode printers** (TSC, Zebra and similar, such as the TSC TE244) work too: they are
 recognised by their model, and the web page prints PDFs and images on their labels, and ready-made
-**air cargo (AWB) labels** with a barcode (see *Label printers*).
+**airline (AWB) labels** with a barcode (see *Airline (AWB) labels*).
 
 ```
 [ PC / phone ] --Wi-Fi/LAN--> [ Raspberry Pi: web page + shared printers ] --USB--> [ printer 1 ]
@@ -55,7 +55,8 @@ the addresses to use.
 **Adding a printer later:** plug it in and switch it on, that is all. The Pi notices it, sets it up with
 its driver and shares it (**auto detect**). The web page shows how that goes: "Setting up ...", then
 "... is ready". That usually takes a minute or two (some printers need a while after they are switched on before
-they answer), and longer if the driver has to be downloaded first, which needs the internet. To turn auto detect
+they answer), and longer if the driver has to be downloaded first, which needs the internet. The Pi also
+**reconnects a printer that stops answering** while a job waits for it (see *Troubleshooting*). To turn both
 off, run the script with `--no-auto-detect`.
 
 **Updating, or running it again:** use the same command. That is safe: printers that are already set up are
@@ -68,7 +69,7 @@ running meanwhile. The installer keeps a copy of itself, `/opt/usb-wifi-print/in
 | `--office` | Also install LibreOffice so Word / Excel / PowerPoint files can be printed. Large download, and conversions are slow on a Pi. |
 | `--reset-printer` | Remove the setup of every USB printer and set up the ones connected now again (e.g. after replacing a printer). Printers that are not connected at that moment are removed. |
 | `--label-printer L` | Treat a USB printer that nothing else could set up as a label printer that speaks language `L`: `tspl` (TSC and many others), `zpl` (Zebra) or `epl` (older Zebra / Eltron). Only needed for a label printer the installer does not recognise by itself (see *Label printers*). |
-| `--no-auto-detect` | Do not set up printers by themselves when they are plugged in later (also turns it off if an earlier run turned it on). |
+| `--no-auto-detect` | Do not set up printers by themselves when they are plugged in later, and do not reconnect one that stops answering (also turns this off if an earlier run turned it on). |
 | `--diagnose` | Install nothing and change nothing: print what the Pi sees (USB devices, whether each printer answers, what CUPS finds, set-up printers, drivers, auto detect, scanners, recent kernel messages) and, for each printer, where it gets stuck. Serial numbers are hidden and the text has no passwords, so it is safe to paste when asking for help. |
 | `--yes` | Do not ask for confirmation before installing. |
 
@@ -76,7 +77,7 @@ running meanwhile. The installer keeps a copy of itself, `/opt/usb-wifi-print/in
 
 Open `http://<pi-address>:9080` (the script prints it; `http://<pi-hostname>.local:9080`
 also works on most networks). The page shows every printer as a card with its status
-(Ready, Printing, Needs attention and why, e.g. "Out of paper"):
+(Ready, Printing, Needs attention and why, e.g. "Out of paper", or Not answering and what to do):
 
 1. **Pick the printer** (the page remembers your choice).
 2. **Choose files** or drop them on the page.
@@ -108,10 +109,10 @@ choose a file. Instead of Pages / Color / Sides you get a preview of the label a
 | **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (the usual shipping label); also 4 × 6 inch, 100 × 100 mm, 100 × 75 mm, 4 × 3 inch, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, or *Other size…* for any width × height. Labels sold as "4 × 3" are usually **100 × 75 mm**, which is a little *narrower* than 4 × 3 inch (101.6 × 76.2 mm): choose 100 × 75 mm for them, or the right border is cut off. |
 | **Label stock** | *Gaps between labels* (the usual kind), *Black mark on back*, or a *Continuous roll*. |
 | **Darkness** | The printer's own setting, or lighter / darker. |
-| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. It applies to the test label and the air cargo label too. |
+| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. It applies to the test label and the airline label too. |
 | **Cut off blank margins** | Crops the white around the artwork so it fills the label: an A4 PDF holding a small shipping label prints as that label. On by default. |
 | **Photo mode** | Prints shades of grey as dots, for photos. Leave it off for text, barcodes and QR codes, which are sharpest without it. |
-| **Adjust position** | *Move right* and *Move down*, in millimetres (−10 to 10, minus moves left / up; 0.1 mm steps). Shifts everything the printer prints (files, test label, air cargo labels), for a label stock that sits a little off the printer's own zero point: if the right border is cut off and the left one is fine, move the print to the left a little (for example −0.5), and check with *Print test label*. Whatever falls outside the label is cut off, never printed on the next one. The preview shows the shift, and the page opens this section by itself when a shift is set. |
+| **Adjust position** | *Move right* and *Move down*, in millimetres (−10 to 10, minus moves left / up; 0.1 mm steps). Shifts everything the printer prints (files, test label, airline labels), for a label stock that sits a little off the printer's own zero point: if the right border is cut off and the left one is fine, move the print to the left a little (for example −0.5), and check with *Print test label*. Whatever falls outside the label is cut off, never printed on the next one. The preview shows the shift, and the page opens this section by itself when a shift is set. |
 | **Advanced** | The printer language and resolution, if the detected ones are wrong, and the size of the gap between labels. |
 
 Supported files: PDF, images (PNG, JPG, GIF, BMP, TIFF, WebP), printer command files (below) and, with
@@ -160,9 +161,10 @@ driver there, for example TSC's for the TE244, not a generic one. The data it pr
 the printer untouched. Phones and tablets cannot print to a label printer, because they send PDF or
 pictures, which it cannot read: use the web page from the phone's browser instead.
 
-### Air cargo (AWB) labels
+### Airline (AWB) labels
 
-Instead of *A file*, choose **Air cargo label** above the form: the page draws the label itself (airline
+At the top of the **Print** box, choose **Airline label** instead of *A file* (the choice is there as soon as a
+label printer is set up, and it picks the label printer for you). The page draws the label itself (airline
 name, a Code 128 barcode, the air waybill number, destination, origin, number of pieces, weight, HAWB number
 and your company name) and prints it on the label printer, one label for each box. The preview next to the
 form is the label as it prints. It is made for a wide label such as 100 × 75 mm (other sizes work: the label is
@@ -262,10 +264,12 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   printer's IEEE 1284 device id; where it is missing, from the maker (TSC: TSPL; Zebra and Eltron: ZPL, or EPL for the old
   LP / TLP 2xxx models). The *Pages* range is handed to Ghostscript, which draws only those pages; the
   *Adjust position* shift moves each finished bitmap by whole printer dots before it is sent, so the preview
-  and the print are the same picture. The test label and the air cargo label are drawn by the web app with
+  and the print are the same picture. The test label and the airline label are drawn by the web app with
   Pillow (text in Liberation Sans, package `fonts-liberation`, with DejaVu as a fallback) and the Code 128 barcode is
   encoded by the app itself; a serialized job is drawn and written one label at a time, so even 1000 labels need
-  little memory.
+  little memory. The queue also has two CUPS settings, `usb-unidir` and `usb-no-reattach`: CUPS then only sends to the
+  printer and does not listen to it. CUPS does that by itself for Zebra, Godex and other label printers, because some of
+  them hang otherwise, but it does not know TSC; it also saves 7 seconds after every job.
 - Sharing uses CUPS' built-in IPP server on port 631, announced over mDNS (avahi).
 - Scanning runs SANE's `scanimage`. The web app's user is in the `scanner` group, which SANE
   allows to open supported USB scanners (a udev rule, `70-usb-wifi-print-scanner.rules`, gives HP
@@ -281,6 +285,11 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   printer when the Pi starts. The service runs the installer's copy in `/opt/usb-wifi-print` with `--hotplug`: it
   sets up printers that have no queue yet, exactly as the installer does, and ends at once if there are none. Its
   messages: `journalctl -u "usb-wifi-print-hotplug@*"`.
+- Reconnecting: the service `usb-wifi-print-watch` asks CUPS every 10 seconds whether a job is waiting for a USB
+  printer that CUPS cannot find. If that printer is connected but does not answer twice in a row, the service resets
+  its USB connection, which to the printer is like being unplugged and plugged in again, and CUPS then sends the job. It
+  does that at most twice, then the page asks for the power switch. A printer that answers is never reset. Its messages:
+  `journalctl -u usb-wifi-print-watch`.
 - The web page runs as an unprivileged `usbprint` user and is installed to `/opt/usb-wifi-print`.
 
 ## Security
@@ -371,12 +380,14 @@ and whether it is set up. The usual reasons and what to do:
 - *It is connected but not set up.* Run the installer again and read what it says for that printer
   (for example "No driver found").
 
-**A printer that is set up "does not answer", or jobs start half a minute late.** A printer can stop answering
-on USB although it looks fine. It cannot print then, and because CUPS asks the USB printers one after the other,
-jobs for the *other* printers have to wait for it as well. (Installer versions before 2026-12-22.1 found no
-printer at all in that state.) Switch that printer off at its power switch, wait 10 seconds and switch it on again.
-If that does not help or it keeps happening, try another USB cable and another USB port, and unplug it while you do
-not need it.
+**The page says "Not answering" (older versions: "Waiting for printer to become available"), or jobs start half a
+minute late.** The printer is switched off or unplugged, or it has stopped answering on USB although it looks fine. It
+cannot print then, and because CUPS asks the USB printers one after the other, jobs for the *other* printers have to
+wait for it as well. If a job is waiting, the Pi tries to reconnect the printer by itself, which takes about a minute
+(not with `--no-auto-detect`). If that does not help, switch the printer off at its power switch, wait 10 seconds and
+switch it on again. Waiting jobs then print by themselves, so there is no need to send them again. Also look at the
+printer's own light: a label printer that is out of labels or ribbon, or that is paused, waits as well. If it keeps
+happening, try another USB cable and another USB port, and unplug the printer while you do not need it.
 
 **"No driver found for ...".** The installer only picks a driver that matches your exact
 model (a wrong driver prints garbage). Search for yours with
@@ -416,7 +427,7 @@ the test label have a tick every 10 mm: hold a ruler against them. If they are n
 is still cut off, open **Adjust position** and move the print away from that edge by a few tenths of a millimetre:
 *Move right* −0.5 if the right border is cut (+0.5 for the left one), *Move down* −0.5 for the bottom
 (+0.5 for the top). Then press **Print test label** again, and repeat until all four sides of the border show.
-The setting is remembered for that printer, and it applies to files and air cargo labels as well.
+The setting is remembered for that printer, and it applies to files and airline labels as well.
 
 **A thin light line runs along the print**, for example through the black square of the test label. That
 is the printer, not the software: a wrinkle in the ribbon, or dirt on the print head. Thread the ribbon
@@ -461,8 +472,9 @@ web page. For more detail: `sudo tail -n 50 /var/log/cups/error_log`.
 ```bash
 sudo rm -f /etc/udev/rules.d/71-usb-wifi-print-hotplug.rules /etc/udev/rules.d/70-usb-wifi-print-scanner.rules
 sudo udevadm control --reload-rules
-sudo systemctl disable --now usb-wifi-print
-sudo rm -rf /etc/systemd/system/usb-wifi-print.service /etc/systemd/system/usb-wifi-print-hotplug@.service
+sudo systemctl disable --now usb-wifi-print-watch usb-wifi-print
+sudo rm -f /etc/systemd/system/usb-wifi-print.service /etc/systemd/system/usb-wifi-print-watch.service
+sudo rm -f /etc/systemd/system/usb-wifi-print-hotplug@.service
 sudo rm -rf /opt/usb-wifi-print /var/lib/usb-wifi-print
 sudo systemctl daemon-reload
 sudo userdel usbprint

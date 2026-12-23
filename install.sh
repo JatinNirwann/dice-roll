@@ -20,7 +20,8 @@
 #      print to them directly (IPP / AirPrint)
 #   4. installs a web page as a service that starts on boot: pick a printer and upload a file
 #      to print it, or scan pages (from a printer that can scan) and save them as JPG or PDF
-#   5. turns on auto detect: a USB printer that is plugged in or switched on later is set up by itself
+#   5. turns on auto detect: a USB printer that is plugged in or switched on later is set up by itself,
+#      and one that stops answering is reconnected
 #
 # Safe to re-run: it updates the app and only sets up printers that are not set up yet.
 
@@ -41,7 +42,7 @@ if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-prin
 fi
 
 APP=usb-wifi-print
-VERSION=2026-12-22.1
+VERSION=2026-12-23.1
 SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
 INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
@@ -50,6 +51,7 @@ SERVICE_USER=usbprint
 SCANNER_RULE=/etc/udev/rules.d/70-$APP-scanner.rules
 HOTPLUG_RULE=/etc/udev/rules.d/71-$APP-hotplug.rules    # auto detect: udev starts the service below when a printer is plugged in
 HOTPLUG_UNIT=/etc/systemd/system/$APP-hotplug@.service
+WATCH_UNIT=/etc/systemd/system/$APP-watch.service       # reconnects a USB printer that stops answering
 LOCK_FILE=/run/$APP.lock
 SETUP_STATUS=/run/$APP/setup.json  # printers being set up, or that could not be; read by the web app
 LABELS_FILE=$STATE_DIR/labels.json  # the label printers (queue -> language, resolution); read by the web app
@@ -62,6 +64,7 @@ ASSUME_YES=0
 DIAGNOSE=0
 AUTO_DETECT=1
 HOTPLUG=0         # --hotplug: started by auto detect
+WATCH=0           # --watch: kept running by auto detect, see watch_printers
 PACKAGES_READY=0  # with --hotplug: looked for an interrupted package install / refreshed the package lists
 PACKAGE_LISTS_NEW=0
 FOUND_PRINTERS="" # the USB printers connect_printers found (the lines of usb_printers), and how many there are
@@ -109,8 +112,8 @@ Usage: sudo bash install.sh [options]
                     that understands language L: tspl (TSC and most others), zpl (Zebra)
                     or epl (old Zebra / Eltron). TSC, Zebra and printers that report their
                     language are recognised without this.
-  --no-auto-detect  do not set up a USB printer by itself when it is plugged in later
-                    (or turn that off again)
+  --no-auto-detect  do not set up a USB printer by itself when it is plugged in later, nor
+                    reconnect one that stops answering (or turn that off again)
   -y, --yes         do not ask for confirmation before installing
   --diagnose        change nothing: show what this machine sees of its USB printers and
                     scanners (for when one is not found); the text has no passwords
@@ -1216,6 +1219,18 @@ ensure_label_support() {
   return 0
 }
 
+# CUPS listens to a printer while it sends a job and for 7 seconds after it, and then gives the printer back to the
+# kernel's driver, which talks to it once more. A label printer has nothing to say, and many do not take all that well:
+# CUPS itself leaves it out for Zebra, Godex, Intermec and others (see /usr/share/cups/usb), but it does not know TSC.
+# Without it there is less that can make the printer hang, and the next job starts 7 seconds sooner.
+LABEL_USB_OPTIONS=(-o usb-unidir-default=true -o usb-no-reattach-default=true)
+
+# The same for the queue of a label printer that an earlier version of this script made, unless somebody chose otherwise.
+label_usb_options() {  # label_usb_options <queue>
+  if LC_ALL=C lpoptions -p "$1" 2>/dev/null | grep -qE '(^| )usb-(unidir|no-reattach)='; then return 0; fi
+  lpadmin -p "$1" "${LABEL_USB_OPTIONS[@]}" 2>/dev/null || true
+}
+
 # A label printer: a raw queue, and its entry in labels.json.
 setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model> <language>
   local uri=$1 did=$2 mm=$3 lang=$4 name dpi head how
@@ -1223,7 +1238,7 @@ setup_label_printer() {  # setup_label_printer <uri> <device-id> <make-and-model
   ensure_label_support
   read -r dpi head < <(label_defaults "$did" "$mm")
   name=$(queue_name_for "${mm:-Label printer}")
-  if ! add_queue "$name" "$uri" "${mm:-$name}" -m raw; then
+  if ! add_queue "$name" "$uri" "${mm:-$name}" -m raw "${LABEL_USB_OPTIONS[@]}"; then
     warn "Could not set up the label printer '${mm:-$uri}'"
     SETUP_REASON="CUPS did not accept it."
     return 1
@@ -1311,8 +1326,10 @@ setup_status() {  # setup_status <bus path> <state> [<name>] [<reason>]
   [[ $2 != forget || -f $SETUP_STATUS ]] || return 0
   install -d -m 755 "${SETUP_STATUS%/*}" 2>/dev/null || return 0
   python3 -I - "$SETUP_STATUS" "$USB_SYSFS" "$$" "$1" "$2" "${3:-}" "${4:-}" 2>/dev/null <<'PY' || true
-import json, os, sys, tempfile, time
+import fcntl, json, os, sys, tempfile, time
 path, sysfs, pid, usb, state, name, reason = sys.argv[1:8]
+lock = os.open(os.path.dirname(path), os.O_RDONLY)
+fcntl.flock(lock, fcntl.LOCK_EX)  # the installer, auto detect and --watch may write it at the same time
 
 def devnum(dev):  # the kernel gives a device a new number every time it is plugged in or switched on
     try:
@@ -1529,7 +1546,12 @@ setup_printers() {
   local -a existing=()
   while IFS= read -r name; do existing+=("$name"); done < <({ LC_ALL=C lpstat -p 2>/dev/null || true; } |
                                                             awk '$1 == "printer" { print $2 }')
-  labels_prune ${existing[@]+"${existing[@]}"}
+  if (( ${#existing[@]} )); then  # none at all: CUPS may be restarting, so nothing is forgotten
+    labels_prune "${existing[@]}"
+    for name in "${existing[@]}"; do
+      if is_label_queue "$name"; then label_usb_options "$name"; fi
+    done
+  fi
 
   if ! ensure_default_printer; then
     if [[ -f $HOTPLUG_RULE ]]; then warn "No USB printer was set up. Plug it in and switch it on: it is then set up by itself."
@@ -1649,8 +1671,9 @@ EOF
 setup_auto_detect() {
   if (( ! AUTO_DETECT )); then
     keep_installer_copy || true  # to run again later: see rerun
-    if [[ -e $HOTPLUG_RULE || -e $HOTPLUG_UNIT ]]; then
-      rm -f "$HOTPLUG_RULE" "$HOTPLUG_UNIT"
+    if [[ -e $HOTPLUG_RULE || -e $HOTPLUG_UNIT || -e $WATCH_UNIT ]]; then
+      systemctl disable --now "${WATCH_UNIT##*/}" >/dev/null 2>&1 || true
+      rm -f "$HOTPLUG_RULE" "$HOTPLUG_UNIT" "$WATCH_UNIT"
       systemctl daemon-reload
       udevadm control --reload-rules 2>/dev/null || true
     fi
@@ -1681,9 +1704,33 @@ EOF
 # To turn that off, run install.sh --no-auto-detect or remove this file.
 ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{ID_USB_INTERFACES}=="*:0701??:*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="$APP-hotplug@%k.service"
 EOF
+  cat >"$WATCH_UNIT" <<EOF
+[Unit]
+Description=Reconnect USB printers that stop answering
+After=cups.service
+
+[Service]
+ExecStart=/bin/bash $INSTALLER_COPY --watch
+Restart=on-failure
+RestartSec=30
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
+EOF
   systemctl daemon-reload
   udevadm control --reload-rules 2>/dev/null || true
+  systemctl enable "${WATCH_UNIT##*/}" >/dev/null 2>&1 || true
   info "A USB printer that you plug in or switch on from now on is set up by itself."
+  if systemctl restart "${WATCH_UNIT##*/}" 2>/dev/null; then
+    info "One that stops answering while a job waits for it is reconnected by itself."
+  else
+    warn "Could not start ${WATCH_UNIT##*/}, so a printer that stops answering has to be switched off and on by hand."
+  fi
 }
 
 # Keeps this script, for auto detect and to run it again. Fails if it does not run from a file that could be copied.
@@ -1706,6 +1753,77 @@ hotplug() {
   connect_printers || true
   ensure_default_printer || true
   add_hp_scanner_driver || true
+}
+
+# The queues with a job that CUPS cannot send because it does not find the printer. (CUPS says so in the language of
+# whoever sent the job; the web page's jobs are in English. An idle queue may still show it from a cancelled job.)
+waiting_queues() {
+  { LC_ALL=C timeout 20 lpstat -l -p 2>/dev/null || true; } |
+    awk '/^printer / { queue = $3 == "now" ? $2 : "" }
+         /^\tWaiting for printer to become available/ && queue != "" { print queue }'
+}
+
+# Resets the USB connection of one device, which to the printer is like being unplugged and plugged in again. If it
+# does not come back, the kernel keeps trying for a minute or two.
+reset_usb() {  # reset_usb <bus path>
+  python3 -I - "$USB_SYSFS/$1" "$USB_DEVFS" 2>/dev/null <<'PY'
+import fcntl, os, sys
+dev, devfs = sys.argv[1:3]
+bus, num = (int(open("%s/%s" % (dev, name)).read()) for name in ("busnum", "devnum"))
+fcntl.ioctl(os.open("%s/%03d/%03d" % (devfs, bus, num), os.O_WRONLY), ord("U") << 8 | 20)  # USBDEVFS_RESET
+PY
+}
+
+# What systemd keeps running (install.sh --watch). A USB printer can stop answering although it looks fine, and a job
+# for it then waits for ever. Often it helps to unplug it and plug it in again, and that can be done from here. It
+# happens only while CUPS says that a job is waiting, when the printer is connected and did not answer twice in a row,
+# and at most twice: if that does not help, somebody has to use the power switch, and the web page says so.
+# Its messages are in the system log: journalctl -u usb-wifi-print-watch
+watch_printers() {
+  local queues path ids kind answers queue uri did mm name num n busy pause=10
+  local -A silent=() resets=() hopeless=()  # by bus path: times without an answer, resets, device number when given up
+  while sleep "$pause"; do
+    pause=10 busy=0
+    queues=$(waiting_queues)
+    if [[ -z $queues && ${#resets[@]} -eq 0 ]]; then silent=(); continue; fi
+    while IFS=$'\x1f' read -r path ids kind answers queue uri did mm name; do
+      [[ -n $path && $kind == *usb* ]] || continue
+      if [[ -n $queue ]]; then name=$(queue_description "$queue"); name=${name:-$queue}; fi
+      if [[ -z $queues ]] || { [[ -n $queue ]] && ! grep -qxF -- "$queue" <<<"$queues"; }; then
+        # no job waits for this one, or not any more
+        if [[ -n ${resets[$path]:-} && $answers == yes ]]; then
+          info "$name answers again."
+          if [[ -n ${hopeless[$path]:-} ]]; then setup_status "$path" forget; fi  # what the page said of it
+        fi
+        unset "silent[$path]" "resets[$path]" "hopeless[$path]"
+        continue
+      fi
+      if [[ $answers != no ]]; then unset "silent[$path]"; continue; fi
+      # The job is for this printer, or this one is too far gone to tell which one it is.
+      num=$(cat "$USB_SYSFS/$path/devnum" 2>/dev/null || true)
+      if [[ -n ${hopeless[$path]:-} ]]; then
+        [[ ${hopeless[$path]} != "$num" ]] || continue
+        unset "silent[$path]" "resets[$path]" "hopeless[$path]"  # it was switched off and on: a new start
+      fi
+      busy=1
+      n=$(( ${silent[$path]:-0} + 1 ))
+      silent[$path]=$n
+      (( n >= 2 )) || continue
+      silent[$path]=0
+      n=${resets[$path]:-0}
+      if (( n < 2 )); then
+        info "$name does not answer and a job is waiting for it: resetting its USB connection."
+        resets[$path]=$(( n + 1 ))
+        reset_usb "$path" || info "It did not come back at once."
+      else
+        warn "$name still does not answer. Switch it off, wait 10 seconds and switch it on again."
+        setup_status "$path" silent "$name"
+        hopeless[$path]=$num
+      fi
+    done < <(usb_printers)
+    if [[ -z $queues ]]; then silent=() resets=() hopeless=()
+    elif (( ! busy )); then pause=60; fi  # nothing to do, for example because the printer is switched off
+  done
 }
 
 # The address other devices should use: the source address of the default route.
@@ -1740,8 +1858,8 @@ confirm() {
     updates_line=$'\n'"  - adds Ubuntu's '$codename-updates' package source, which this system is missing"
   fi
   if (( AUTO_DETECT )); then
-    auto_line=$'\n'"  - turns on auto detect: a USB printer that you plug in later is set up by itself, with its driver
-    (not wanted? add --no-auto-detect)"
+    auto_line=$'\n'"  - turns on auto detect: a USB printer that you plug in later is set up by itself, with its driver,
+    and one that stops answering is reconnected (not wanted? add --no-auto-detect)"
   fi
   if (( RESET_PRINTER )); then
     reset_line=$'\n'"  --reset-printer: every USB printer setup is removed and set up again."
@@ -1856,7 +1974,7 @@ diagnose() {
     line=$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' "$pkg" 2>/dev/null || true)
     if [[ $line == ii* ]]; then info "$pkg: ${line#*|}"; else info "$pkg: not installed"; fi
   done
-  for svc in cups ipp-usb avahi-daemon "$APP"; do
+  for svc in cups ipp-usb avahi-daemon "$APP" "$APP-watch"; do
     line=$(systemctl is-active "$svc" 2>/dev/null || true)
     info "service $svc: ${line:-unknown}"
   done
@@ -1864,7 +1982,7 @@ diagnose() {
   say "Auto detect"
   if [[ -f $HOTPLUG_RULE && -f $HOTPLUG_UNIT && -f $INSTALLER_COPY ]]; then
     info "On, with installer $(sed -n 's/^VERSION=//p' "$INSTALLER_COPY" | head -n 1). Its last messages:"
-    out=$(journalctl -u "$APP-hotplug@*" -n 25 --no-pager -o cat 2>/dev/null || true)
+    out=$(journalctl -u "$APP-hotplug@*" -u "$APP-watch" -n 25 --no-pager -o cat 2>/dev/null || true)
     hide_serials <<<"${out:-(none)}" | sed -e '/^$/d' -e 's/^/    /'
   else
     info "Off"
@@ -1940,7 +2058,8 @@ main() {
       -y|--yes) ASSUME_YES=1 ;;
       --diagnose) DIAGNOSE=1 ;;
       --no-auto-detect) AUTO_DETECT=0 ;;
-      --hotplug) HOTPLUG=1 ;;  # not for people: auto detect runs this
+      --hotplug) HOTPLUG=1 ;;  # not for people: auto detect runs this one and the next
+      --watch) WATCH=1 ;;
       --port) [[ $# -ge 2 ]] || die "--port needs a value"; PORT=$2; shift ;;
       -h|--help) usage; exit 0 ;;
       *) usage >&2; die "unknown option: $1" ;;
@@ -1956,6 +2075,7 @@ main() {
   if (( DIAGNOSE )); then diagnose; exit 0; fi
   command -v apt-get >/dev/null || die "this installer needs a Debian-based system (Raspberry Pi OS, Debian, Ubuntu)"
   if (( HOTPLUG )); then hotplug; exit 0; fi
+  if (( WATCH )); then watch_printers; exit 0; fi
   confirm
   take_lock
 
@@ -2134,6 +2254,9 @@ DETAILS_TTL = 60  # seconds a printer's abilities are cached; they only change w
 ROUTINE_MESSAGE = re.compile(r"exited with no errors|^ready to print|^sending data|^waiting for|^connected to|"
                              r"^printing page|^rendering|completed", re.I)
 
+# What CUPS says of a USB printer as long as it cannot find it: it is off or unplugged, or it has stopped answering.
+NOT_FOUND_MESSAGE = "Waiting for printer to become available"
+
 # Plain-English versions of the CUPS printer-state-reasons worth telling people about.
 ALERTS = {
     "offline": "Printer is offline or switched off",
@@ -2162,8 +2285,8 @@ def run(cmd, timeout=30, **kwargs):
 def get_printers():
     """Every CUPS queue as {name: {state, detail, info}}, and the name of the default one.
 
-    "info" is the printer's description, e.g. "HP Ink Tank 310 series". Returns ({}, None) if
-    CUPS is unavailable.
+    "state" is idle, printing, stopped or silent (a job waits for it, but CUPS cannot find it); "info" is the
+    printer's description, e.g. "HP Ink Tank 310 series". Returns ({}, None) if CUPS is unavailable.
     """
     try:
         out = run(["lpstat", "-l", "-d", "-p"]).stdout
@@ -2189,7 +2312,9 @@ def get_printers():
             message = line.strip()
             if not line.startswith("\t") or message == "Form mounted:":
                 continue
-            if current["state"] != "idle":
+            if current["state"] == "printing" and message.startswith(NOT_FOUND_MESSAGE):
+                current.update(state="silent", detail=not_found_advice())
+            elif current["state"] != "idle":
                 current["detail"] = message  # why it is stopped, or how far the job has got
             elif not ROUTINE_MESSAGE.search(message):
                 current["detail"] = "Last message: " + message
@@ -2199,6 +2324,14 @@ def get_printers():
             reasons = [r.strip() for r in line.split(":", 1)[1].split(",")]
             current["detail"] = describe_alerts(reasons)
     return printers, default
+
+
+def not_found_advice():
+    """What to do about a printer that CUPS cannot find. (With auto detect on, install.sh --watch reconnects it.)"""
+    first = "the Pi tries to reconnect it by itself. If it still does not answer after two minutes, " \
+        if os.path.exists(HOTPLUG_RULE) else ""
+    return "Is it switched on and plugged in? If so, %sswitch it off, wait 10 seconds and switch it on again. " \
+        "Waiting jobs then print by themselves." % first
 
 
 def printer_details(name):
@@ -3312,7 +3445,7 @@ def api_airline_print():
             pages = [placed(lambda cw, ch: art.render(v["first"]), s, w, h, dpi)]
             each = copies * v["count"]
         chunks = label_chunks(language, pages, w, h, s, each)
-        job_id = send_label_chunks(name, chunks, "Air cargo %s-%s" % (v["code"], v["awb"]))
+        job_id = send_label_chunks(name, chunks, "Airline label %s-%s" % (v["code"], v["awb"]))
     except LabelError as exc:
         return jsonify(error=str(exc)), 400
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -3742,7 +3875,7 @@ __APP_PY__
   .printer-icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; flex: none;
                   background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); }
   .printer.is-selected .printer-icon { color: var(--accent); }
-  .printer-body { flex: 1; min-width: 0; display: grid; gap: 5px; }
+  .printer-body { flex: 1; min-width: 0; display: grid; gap: 5px; align-content: start; }
   .printer-name { font-weight: 600; padding-right: 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .printer-tags { display: flex; flex-wrap: wrap; gap: 6px; }
   .tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 20px; padding: 0 8px;
@@ -3972,7 +4105,7 @@ __APP_PY__
       <div class="mode" id="mode" hidden>
         <div class="segmented" role="radiogroup" aria-label="What to print">
           <label class="is-checked"><input type="radio" name="lmode" value="file" checked>A file</label>
-          <label><input type="radio" name="lmode" value="airline">Air cargo label</label>
+          <label><input type="radio" name="lmode" value="airline">Airline label</label>
         </div>
       </div>
       <div class="dropzone" id="drop" tabindex="0" role="button" aria-describedby="types">
@@ -4175,7 +4308,7 @@ const store = {  // the browser may refuse storage (private mode); everything wo
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
 };
-const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"]};
+const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"], silent: ["Not answering", "is-bad"]};
 const JOB_STATES = {printing: ["In queue", "is-warn"], sent: ["Sent", "is-ok"], cancelled: ["Cancelled", "is-off"]};
 
 let printers = [];
@@ -4273,7 +4406,7 @@ function showSelection() {
   $("print-target").innerHTML = p ? `to <strong>${esc(p.info)}</strong>` : "";
   // only the options the selected printer's driver offers; label printers have their own
   const air = lbl && labelMode === "airline";
-  $("mode").hidden = !lbl;
+  $("mode").hidden = !printers.some(q => q.label);  // also while another printer is chosen, or nobody finds the airline label
   $("drop").hidden = $("files").hidden = air;
   $("airline").hidden = !air;
   $("al-new").hidden = !air;
@@ -4286,7 +4419,8 @@ function showSelection() {
   $("label-panel").hidden = !lbl;
   $("print-test").hidden = !lbl;
   $("calibrate").hidden = !(lbl && p.label.calibrate);
-  if (lbl) { showLabel(p); showMode(); } else labelFor = null;
+  if (lbl) showLabel(p); else labelFor = null;
+  showMode();
   updateTypes();
   renderFiles();
   if (air) loadMaster();
@@ -4459,7 +4593,7 @@ function syncLabel(p) {  // what depends on the current choices: the custom size
   if (!l.ready) hint = "Printing PDFs and images on a label printer needs the python3-pil and ghostscript packages. Run the installer again.";
   else if (!["tspl", "zpl", "epl"].includes(language)) hint = "This printer's command language is not known, so only files that already hold printer commands (.zpl, .tspl, .epl, .prn) can be sent. If it understands TSPL, ZPL or EPL, choose it under Advanced.";
   else if (l.head_mm && w > l.head_mm + 0.5) hint = `This printer prints up to ${mmText(l.head_mm)} mm wide, so the edge of a ${mmText(w)} mm label would be cut off.`;
-  else if (airlineOn() && h > w * 1.05) hint = "The air cargo label is made for a wide label such as 100 × 75 mm. On a tall label it prints small.";
+  else if (airlineOn() && h > w * 1.05) hint = "The airline label is made for a wide label such as 100 × 75 mm. On a tall label it prints small.";
   $("label-hint").textContent = hint;
   $("label-hint").hidden = !hint;
   $("label-hint").classList.toggle("is-warn", !!hint);
@@ -4667,13 +4801,18 @@ async function printAirline() {
 
 function showMode() {
   document.querySelectorAll("input[name=lmode]").forEach(input => {
-    input.checked = input.value === labelMode;
+    input.checked = (input.value === "airline") === airlineOn();
     input.parentElement.classList.toggle("is-checked", input.checked);
   });
 }
 document.querySelectorAll("input[name=lmode]").forEach(input => input.addEventListener("change", () => {
   labelMode = input.value === "airline" ? "airline" : "file";
   store.set("labelmode", labelMode);
+  const p = current(), labelPrinter = printers.find(q => q.label);
+  if (labelMode === "airline" && labelPrinter && !(p && p.label)) {  // only a label printer can print it
+    selected = labelPrinter.name;
+    store.set("printer", selected);
+  }
   setNotice($("msg"), "");
   previewFile = undefined;
   showSelection();
