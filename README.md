@@ -12,7 +12,8 @@ itself**. Afterwards, anyone on the same Wi-Fi can
 
 **Label and barcode printers** (TSC, Zebra and similar, such as the TSC TE244) work too: they are
 recognised by their model, and the web page prints PDFs and images on their labels, and ready-made
-**airline (AWB) labels** with a barcode (see *Airline (AWB) labels*).
+**airline (AWB) labels** with a barcode (see *Airline (AWB) labels*). **To / From labels** with the addresses, the
+invoice and the packet number can be printed on labels or on A4 paper, or saved as a PDF (see *To / From labels*).
 
 ```
 [ PC / phone ] --Wi-Fi/LAN--> [ Raspberry Pi: web page + shared printers ] --USB--> [ printer 1 ]
@@ -76,16 +77,36 @@ running meanwhile. The installer keeps a copy of itself, `/opt/usb-wifi-print/in
 ## Print from the web page
 
 Open `http://<pi-address>:9080` (the script prints it; `http://<pi-hostname>.local:9080`
-also works on most networks). The page shows every printer as a card with its status
-(Ready, Printing, Switched off, Needs attention and why, e.g. "Out of paper", or Not answering and what to do):
+also works on most networks). The page has five sections, on the left (on a phone: at the bottom):
 
-1. **Pick the printer** (the page remembers your choice).
+| Section | What it is for |
+| --- | --- |
+| **Files** | Print PDFs, pictures and text, on paper or on labels. |
+| **Airline label** | The air cargo label with its barcode, on a label printer: see *Airline (AWB) labels*. |
+| **To / From label** | One label for each packet of a shipment, on labels, on paper or as a PDF: see *To / From labels*. |
+| **Scan** | Turn paper into a PDF or pictures: see *Scan from the web page*. |
+| **Printers** | What is connected, and the address of each printer for your other devices. |
+
+To print a file:
+
+1. **Pick the printer** (each section remembers your choice).
 2. **Choose files** or drop them on the page.
 3. Set copies and pages if needed. The other options follow the printer you picked:
    **Color / Black & white** for color printers (black & white uses only the black ink),
    and **one- or two-sided** for printers whose driver offers it.
 4. Press **Print**. Recent jobs show which printer they went to; a job still waiting can be
    cancelled.
+
+Every printer is shown with what is true at that moment:
+
+| The page says | Meaning |
+| --- | --- |
+| **Ready**, **Printing** | It is connected and switched on. |
+| **Not connected** | It is switched off or its USB cable is unplugged. What you print now waits, and prints by itself when the printer is back. |
+| **Not answering**, **Not printing** | It is connected but does not react, or takes no data (out of labels, cover open, paused). The page says what to do. |
+| **Needs attention** | It stopped, and the page says why, e.g. "Out of paper". |
+
+The button at the top right switches between a light and a dark page; until you press it, the page follows your device.
 
 Supported files: PDF, PostScript, plain text and images (PNG, JPG, GIF, BMP, TIFF). With
 `--office` also DOC(X), ODT, RTF, XLS(X), ODS, PPT(X), ODP. Upload limit: 100 MB.
@@ -100,20 +121,25 @@ hands the data to the printer untouched, and tells the web page about it. The pa
 converting: a PDF or an image becomes a picture of exactly one label, sent to the printer in its
 own language. There is no driver to download.
 
-On the page the printer's card says **Label printer**, with its resolution and language. Pick it and
-choose a file. Instead of Pages / Color / Sides you get a preview of the label as it will print
-(black is printed) and these settings, which the page remembers for that printer:
+On the page the printer's card says **Label printer**, with its language and resolution. Pick it under **Files** and
+choose a file. Instead of Color / Sides you get a preview of the label as it will print
+(black is printed; click it to see it larger) and these settings, which the page remembers for that printer:
 
 | Setting | What it does |
 | --- | --- |
-| **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (the usual shipping label); also 4 × 6 inch, 100 × 100 mm, 100 × 75 mm, 4 × 3 inch, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, or *Other size…* for any width × height. Labels sold as "4 × 3" are usually **100 × 75 mm**, which is a little *narrower* than 4 × 3 inch (101.6 × 76.2 mm): choose 100 × 75 mm for them, or the right border is cut off. |
+| **Size of one label** | Set it to the size of **one** label on the roll (measure it, or read it on the roll's box), not of the whole strip. Default 100 × 150 mm (the usual shipping label); also 100 × 75, 100 × 100, 100 × 50, 75 × 50, 60 × 40, 50 × 30, 50 × 25 and 40 × 30 mm, exactly 4 × 3 and 4 × 6 inch, or *Other size…* for any width × height. Labels sold as "4 × 3" are usually **100 × 75 mm**, which is a little *narrower* than 4 × 3 inch (101.6 × 76.2 mm): choose 100 × 75 mm for them. |
 | **Label stock** | *Gaps between labels* (the usual kind), *Black mark on back*, or a *Continuous roll*. |
 | **Darkness** | The printer's own setting, or lighter / darker. |
-| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. It applies to the test label and the airline label too. |
+| **Rotate** | *Automatic* turns wide artwork a quarter turn to fit a tall label (and the reverse), as a landscape shipping label on a portrait roll needs; Word / Excel / PowerPoint pages are never turned automatically, so text stays upright. Or choose the turn yourself; *180°* if your printer's labels come out upside down. It applies to every label that the page draws, too. |
 | **Cut off blank margins** | Crops the white around the artwork so it fills the label: an A4 PDF holding a small shipping label prints as that label. On by default. |
 | **Photo mode** | Prints shades of grey as dots, for photos. Leave it off for text, barcodes and QR codes, which are sharpest without it. |
-| **Adjust position** | *Move right* and *Move down*, in millimetres (−10 to 10, minus moves left / up; 0.1 mm steps). Shifts everything the printer prints (files, test label, airline labels), for a label stock that sits a little off the printer's own zero point: if the right border is cut off and the left one is fine, move the print to the left a little (for example −0.5), and check with *Print test label*. Whatever falls outside the label is cut off, never printed on the next one. The preview shows the shift, and the page opens this section by itself when a shift is set. |
+| **Move left / right**, **Move up / down** | Moves everything the printer prints (files, test label, airline and To / From labels), for a printer that does not print in the middle of the label. Each press on an arrow is 0.5 mm; a finer number can be typed (−10 to 10 mm, minus is left / up). If the print sits too far to the right, press the left arrow, and check with *Print test label*. Whatever falls outside the label is cut off, never printed on the next one. The preview shows the shift. |
 | **Advanced** | The printer language and resolution, if the detected ones are wrong, and the size of the gap between labels. |
+
+**Borders.** "4 inch" labels are often only 100 mm wide, and many printers print a millimetre or two beside the middle, so
+a border right at the edge would miss the paper. What the page draws or fits onto a label therefore stays about 4 mm away from the
+left and right edge and about 3 mm from the top and bottom (less on small labels). A file that has the size of the label already
+is printed in exactly its own size, so that its barcodes stay sharp, unless it comes nearer than 1 mm to an edge.
 
 Supported files: PDF, images (PNG, JPG, GIF, BMP, TIFF, WebP), printer command files (below) and, with
 `--office`, Word / Excel / PowerPoint. A PDF with several pages prints one label per page (up to 50);
@@ -131,8 +157,8 @@ print up to 50 at a time, for example `1-50` and then `51-100`. Paper printers t
 **The first time**, press **Print test label**. It prints a label with a border, rulers, an arrow
 marked TOP and the size, so you can see at once whether size, position and direction are right: the
 border should show on all four sides of *one* label, and TOP should be at the top. If it comes out
-upside down, set *Rotate* to 180°. If it runs over two labels or its border is cut off, the size is
-wrong, or the print needs a small *Adjust position* shift (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
+upside down, set *Rotate* to 180°. If it runs over two labels, the size is wrong. If it is not in the middle, or a side of
+the border is missing, move the print with the arrows (see *Troubleshooting*). The rulers have a tick every 10 mm, so you can measure a label with them. After loading a new roll, or changing the label size,
 press **Calibrate**: the printer feeds a few labels to measure them (TSPL and ZPL printers; there is
 nothing to calibrate on a continuous roll).
 
@@ -176,8 +202,7 @@ pictures, which it cannot read: use the web page from the phone's browser instea
 
 ### Airline (AWB) labels
 
-At the top of the **Print** box, choose **Airline label** instead of *A file* (the choice is there as soon as a
-label printer is set up, and it picks the label printer for you). The page draws the label itself (airline
+Open **Airline label** in the menu (it picks the label printer for you). The page draws the label itself (airline
 name, a Code 128 barcode, the air waybill number, destination, origin, number of pieces, weight, HAWB number
 and your company name) and prints it on the label printer, as many times as you say. The preview next to the
 form is the label as it prints. It is made for a wide label such as 100 × 75 mm (other sizes work: the label is
@@ -209,12 +234,30 @@ The airline names and companies you print are kept in `/var/lib/usb-wifi-print/a
 (`141` is the only entry to begin with). Edit the file to correct or add entries: it is read again at once, and
 running the installer again leaves it alone.
 
+### To / From labels
+
+Address labels for the packets of a shipment, as in [label-pub](https://github.com/JatinNirwann/label-pub): consignee, shipper /
+exporter, invoice number and a large "Pkt No. 1/180", one label for each packet. Open **To / From label**, fill in the form, and
+
+- press **Print** with a **label printer**: the label is drawn for the size of your labels, the texts as large as they fit, or
+- press **Print** with a **paper printer**: each label is an A4 page, landscape, or
+- press **Download PDF** to save those A4 pages as one PDF. This works without any printer, too.
+
+| Field | What to enter |
+| --- | --- |
+| **Consignee**, **Shipper / Exporter** | Name (up to 100 characters) and address (up to 300, in as many lines as you like). Long texts wrap and get smaller; if they still do not fit, the page says so. |
+| **Invoice number** | Up to 40 characters, printed as "INV. ..." |
+| **Packet range** | `1-25/180` prints packets 1 to 25 of 180, so 25 labels. `152/188` prints just packet 152. Up to 1000 labels at a time. |
+
+All fields are needed. The labels can hold the letters of Western European languages; the page names any other letter that it
+cannot print. What you typed stays in your browser until you press **Clear**.
+
 ## Scan from the web page
 
 If the printer is an all-in-one, the page has a **Scan** section. Put the page face down on the
 glass, pick the quality (300 dpi is good for documents) and color, and press **Scan page**.
 Each page shows up as a thumbnail with a **JPG** download; scan more pages, then press
-**Save as PDF** to get them all in one file. **Clear** starts a new document.
+**Save as PDF** to get them all in one file. **Remove all** starts a new document.
 
 Scanning uses SANE, the standard Linux scanner drivers. That covers most USB scanners and
 all-in-ones (the Canon MF3010 works with SANE's own `pixma` driver; no Canon download needed)
@@ -229,7 +272,7 @@ scanner is busy.
 
 Every printer is shared under its own name, for example **`HP_Ink_Tank_310`** (a printer set up
 by an older version of this script keeps its name **`USB_Printer`**). The page lists each
-printer's address with a Copy button, and the installer prints them at the end. Below,
+printer's address under **Printers**, with a Copy button, and the installer prints them at the end. Below,
 `<name>` is that name:
 
 | Device | How |
@@ -254,6 +297,11 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
 - The web app saves an upload to a temp file, hands it to CUPS with `lp` for the chosen
   printer, and deletes it. Printing, drivers and format conversion are all done by CUPS; the
   page only offers the options (color, two-sided) the chosen printer's driver supports.
+- Whether a printer is connected: CUPS calls a USB printer idle even when it is unplugged. The web app therefore looks for
+  each printer in the kernel's list of USB devices (`/sys/bus/usb/devices`), by the serial number and model in its address,
+  every time the page asks. Of printers in the network it only says what CUPS says.
+- The page is one file that loads nothing from the internet. Its font is Geist (SIL Open Font License 1.1), its icons are
+  from Lucide (ISC license); both are inside the page.
 - Each USB printer gets its own CUPS queue, named after the printer (e.g. `HP_Ink_Tank_310`)
   and shown by its model name. If CUPS has no default printer yet, one of them becomes the
   default; the web page marks it and selects it first.
@@ -276,11 +324,12 @@ step. A PC adds it with the maker's own driver, and phones use the web page: see
   copies) and sent with `lp -o raw`, so CUPS passes it on unchanged. The language comes from the `CMD:` field of the
   printer's IEEE 1284 device id; where it is missing, from the maker (TSC: TSPL; Zebra and Eltron: ZPL, or EPL for the old
   LP / TLP 2xxx models). The *Pages* range is handed to Ghostscript, which draws only those pages; the
-  *Adjust position* shift moves each finished bitmap by whole printer dots before it is sent, so the preview
-  and the print are the same picture. The test label and the airline label are drawn by the web app with
+  position setting moves each finished bitmap by whole printer dots before it is sent, so the preview
+  and the print are the same picture. The test label, the airline label and the To / From label are drawn by the web app with
   Pillow (text in Liberation Sans, package `fonts-liberation`, with DejaVu as a fallback) and the Code 128 barcode is
   encoded by the app itself; a serialized job is drawn and written one label at a time, so even 1000 labels need
-  little memory.
+  little memory. For paper, the app writes the To / From labels as a PDF itself and prints it on A4, scaled down a little
+  if the printer cannot print that near to the edge.
 - **Sending to a label printer** is done by a small CUPS backend of its own, `/usr/lib/cups/backend/usb-label`, not by
   the one that comes with CUPS. That one is made for paper printers: when the printer is switched off in the middle of a
   job, CUPS sends the *whole* job again some minutes later, so labels come out twice. It also asks the printer who it is
@@ -401,8 +450,12 @@ and whether it is set up. The usual reasons and what to do:
 - *It is connected but not set up.* Run the installer again and read what it says for that printer
   (for example "No driver found").
 
+**The page says "Not connected" although the printer is switched on.** The Pi does not see it on any USB port. Check that
+the cable is plugged in at both ends, try another cable and another port of the Pi (not a hub), and switch the printer off
+and on. `lsusb` on the Pi lists what it sees.
+
 **The page says "Not answering" (older versions: "Waiting for printer to become available"), or jobs start half a
-minute late.** The printer is switched off or unplugged, or it has stopped answering on USB although it looks fine. It
+minute late.** The printer has stopped answering on USB although it looks fine. It
 cannot print then, and because CUPS asks the USB printers one after the other, jobs for the *other* printers have to
 wait for it as well. If a job is waiting, the Pi tries to reconnect the printer by itself, which takes about a minute
 (not with `--no-auto-detect`). If that does not help, switch the printer off at its power switch, wait 10 seconds and
@@ -413,8 +466,7 @@ you do not need it.
 **A label printer prints old labels again after it was switched off and on, or stops answering afterwards.** Update with
 the one-line command (see *Install*): versions before 2026-12-23.2 sent the whole job again, and they asked the printer who
 it is while it was printing. The update cancels label jobs that are still waiting, because they may be half printed; print
-what is missing again. The page now says "Switched off" for a label printer that is off. If it says so although the
-printer is on, the Pi does not see it on USB: check the cable, or try another port.
+what is missing again.
 
 **A label printer says "Not printing".** It has not taken any data for 20 seconds. Look at its light: labels or ribbon may be
 used up, the cover may be open, or it may be paused. If none of that is the case, switch it off, wait 10 seconds and
@@ -453,12 +505,12 @@ size…* if it is not in the list) and press **Calibrate**, then print the test 
 the test label have a tick every 10 mm: hold a ruler against them. If they are not 10 mm apart, the
 *Resolution* under *Advanced* is wrong.
 
-**Only the right (or left, top, bottom) border is cut off, the rest is fine.** The size is nearly right:
-"4 × 3" labels are usually 100 × 75 mm, not 4 × 3 inch (101.6 × 76.2 mm), so choose **100 × 75 mm**. If a border
-is still cut off, open **Adjust position** and move the print away from that edge by a few tenths of a millimetre:
-*Move right* −0.5 if the right border is cut (+0.5 for the left one), *Move down* −0.5 for the bottom
-(+0.5 for the top). Then press **Print test label** again, and repeat until all four sides of the border show.
-The setting is remembered for that printer, and it applies to files and airline labels as well.
+**Only the right (or left, top, bottom) border is cut off, or the print is not in the middle.** First set the real size of the
+labels: "4 × 3" labels are usually 100 × 75 mm, not 4 × 3 inch (101.6 × 76.2 mm). Then press **Print test label**, measure
+how far the border is from the left and from the right edge of the label, and move the print by half of the difference with
+the arrows of **Move left / right** (**Move up / down** for the top and the bottom). Example: 5.5 mm on the left and 2.5 mm on
+the right: move it 1.5 mm to the left (three presses on the left arrow, or type −1.5). The setting is remembered for that
+printer when you print, and it applies to files and all labels.
 
 **A thin light line runs along the print**, for example through the black square of the test label. That
 is the printer, not the software: a wrinkle in the ribbon, or dirt on the print head. Thread the ribbon
@@ -467,9 +519,9 @@ printer is off and cool.
 
 **A label comes out upside down, shifted, or cut off at an edge.** Upside down: set *Rotate* to 180°. Shifted
 or cut off at the top or bottom: the *Label size* or *Label stock* does not match the roll, or the printer has
-not been calibrated for it (press **Calibrate**); if only a millimetre or so is missing, use *Adjust position*
-(see above). Cut off at the side: the label is wider than the print head (the page warns about that), or the
-artwork is wider than the label, or the print sits a little off to one side (*Adjust position*).
+not been calibrated for it (press **Calibrate**); if only a millimetre or so is missing, move the print with the arrows
+(see above). Cut off at the side: the label is wider than the print head (the page warns about that), or the print sits a
+little off to one side (move it with the arrows).
 
 **"This file has more than 50 pages to print."** A label job holds at most 50 labels. Choose a part of the
 file with the *Pages* box (for example `1-50`, then `51-100`).

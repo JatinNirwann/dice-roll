@@ -42,7 +42,7 @@ if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-prin
 fi
 
 APP=usb-wifi-print
-VERSION=2026-12-27.1
+VERSION=2026-12-27.2
 SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
 INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
@@ -2944,13 +2944,15 @@ def run(cmd, timeout=30, **kwargs):
 
 
 def get_printers():
-    """Every CUPS queue as {name: {state, detail, info}}, and the name of the default one.
+    """Every CUPS queue as {name: {state, detail, info, address}}, and the name of the default one.
 
     "state" is idle, printing, stopped or silent (a job waits for it, but CUPS cannot find it); "info" is the
-    printer's description, e.g. "HP Ink Tank 310 series". Returns ({}, None) if CUPS is unavailable.
+    printer's description, e.g. "HP Ink Tank 310 series"; "address" is what CUPS calls the device URI.
+    CUPS does not notice when an idle printer is switched off or unplugged: see connected_printers.
+    Returns ({}, None) if CUPS is unavailable.
     """
     try:
-        out = run(["lpstat", "-l", "-d", "-p"]).stdout
+        out = run(["lpstat", "-l", "-d", "-p", "-v"]).stdout
     except (OSError, subprocess.SubprocessError):
         return {}, None
     printers, current, expect_reason, default = {}, None, False, None
@@ -2964,8 +2966,14 @@ def get_printers():
             name, rest = m.groups()
             state = "printing" if rest.startswith("now printing") else \
                     "idle" if rest.startswith("is idle") else "stopped"
-            current = printers[name] = {"state": state, "detail": "", "info": name}
+            current = printers[name] = {"state": state, "detail": "", "info": name, "address": ""}
             expect_reason = True
+            continue
+        m = re.match(r"device for (\S+): (.*)", line)  # these come after all printers
+        if m:
+            current = None
+            if m.group(1) in printers:
+                printers[m.group(1)]["address"] = m.group(2)
         elif current is None:
             continue
         elif expect_reason:
@@ -3054,7 +3062,34 @@ def to_pdf(src, outdir):
     return pdf
 
 
-def submit(printer, path, title, copies, pages, sides, color, raw=False):
+class PdfFile:
+    """Writes a PDF object by object, and in the end the table that says where each of them is."""
+    def __init__(self):
+        self.out, self.offsets = io.BytesIO(), {}
+        self.out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+
+    def add(self, number, body, data=None):
+        """An object: its dictionary, and `data` if it is a stream."""
+        self.offsets[number] = self.out.tell()
+        self.out.write(b"%d 0 obj\n" % number)
+        if data is None:
+            self.out.write(body.encode("ascii"))
+        else:
+            self.out.write(body.removesuffix(">>").encode("ascii") + b"/Length %d >>\nstream\n" % len(data) + data + b"\nendstream")
+        self.out.write(b"\nendobj\n")
+
+    def finished(self):
+        """The file. (Object 1 is its catalog, and the numbers must have no gaps.)"""
+        table = self.out.tell()
+        self.out.write(b"xref\n0 %d\n0000000000 65535 f \n" % (len(self.offsets) + 1))
+        for number in range(1, len(self.offsets) + 1):
+            self.out.write(b"%010d 00000 n \n" % self.offsets[number])
+        self.out.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%EOF\n" % (len(self.offsets) + 1, table))
+        self.out.seek(0)
+        return self.out
+
+
+def submit(printer, path, title, copies, pages, sides, color, raw=False, paper=None):
     cmd = ["lp", "-d", printer, "-n", str(copies), "-t", title]
     if raw:  # printer commands: CUPS passes them to the printer untouched
         cmd += ["-o", "raw"]
@@ -3064,6 +3099,8 @@ def submit(printer, path, title, copies, pages, sides, color, raw=False):
         cmd += ["-o", "sides=" + sides]
     if color:
         cmd += ["-o", "print-color-mode=" + color]
+    if paper:  # fit: printers cannot print up to the edge, and some leave out more than others
+        cmd += ["-o", "media=" + paper, "-o", "print-scaling=fit"]
     r = run(cmd + [path])
     m = re.search(r"request id is \S+-(\d+)", r.stdout)
     if r.returncode != 0 or not m:
@@ -3071,11 +3108,97 @@ def submit(printer, path, title, copies, pages, sides, color, raw=False):
     return int(m.group(1))
 
 
+# ------------------------------------------------------------------ is the printer connected?
+# CUPS says "idle" of a printer that is switched off or unplugged, too: it only looks for a printer when there is something to
+# print. Linux knows better, since a USB device is gone from its list the moment it is off.
+USB_DEVICES = "/sys/bus/usb/devices"
+
+
+def usb_value(dev, name):
+    """What Linux says of a USB device, with "?" for every character that is not ASCII, as CUPS has it in its addresses."""
+    try:
+        with open(os.path.join(USB_DEVICES, dev, name), "rb") as f:
+            units = f.read().removesuffix(b"\n").decode("utf-8", "replace").encode("utf-16-le")
+    except OSError:
+        return ""
+    return "".join(chr(low) if low < 128 and not high else "?" for low, high in zip(units[::2], units[1::2]))
+
+
+def model_key(name):
+    """A name to compare: only letters and digits, "Hewlett-Packard" as "hp", no "series" at the end (as install.sh does it)."""
+    return re.sub("series$", "", re.sub("[^a-z0-9]", "", name.lower().replace("hewlett-packard", "hp")))
+
+
+def usb_devices():
+    """What is connected by USB right now, or None if Linux does not say."""
+    try:
+        entries = sorted(os.listdir(USB_DEVICES))
+    except OSError:
+        return None
+    devices = []
+    for dev in entries:
+        if ":" in dev or not usb_value(dev, "idVendor") or usb_value(dev, "bDeviceClass") == "09":  # (09: a hub)
+            continue
+        parts = [e for e in entries if e.startswith(dev + ":")]
+        maker, product = usb_value(dev, "manufacturer"), usb_value(dev, "product")
+        names = [product, maker + " " + product] if product else []
+        for part in parts:  # what the printer says of itself, if Linux asked it
+            says = dict(field.strip().partition(":")[::2] for field in usb_value(part, "ieee1284_id").split(";"))
+            model = says.get("MDL") or says.get("MODEL")
+            if model:
+                names += [model, (says.get("MFG") or says.get("MANUFACTURER") or "") + " " + model]
+        kinds = {tuple(usb_value(part, "bInterface" + key) for key in ("Class", "SubClass", "Protocol")) for part in parts}
+        devices.append({"dev": dev, "ids": usb_value(dev, "idVendor") + ":" + usb_value(dev, "idProduct"), "serial": usb_value(dev, "serial"),
+                        "names": {model_key(n) for n in names} - {""}, "prints": any(k[0] == "07" for k in kinds),
+                        "ipp": ("07", "01", "04") in kinds})
+    return devices
+
+
+def label_device(address, devices):
+    """The device that a usb-label:// address stands for, by the same rules as usb-label, which prints on it."""
+    options = dict(o.partition("=")[::2] for o in address.partition("?")[2].split("&"))
+    wanted, same = unquote(options.get("serial", "")), [d for d in devices if d["ids"] == options.get("id", "").lower()]
+    return next((d for d in same if d["serial"] == wanted), same[0] if len(same) == 1 and not (wanted and same[0]["serial"]) else None)
+
+
+def connected_printers(printers):
+    """For each of CUPS' printers whether it is connected to this machine and switched on: {name: True, False, or None if that
+    cannot be said}. Nothing can be said of printers in the network."""
+    devices, answers, models, taken = usb_devices(), dict.fromkeys(printers), {}, []
+    if devices is None:
+        return answers
+    for name, p in printers.items():
+        address = p["address"]
+        usb = re.match(r"(?:usb://|hp(?:fax)?:/usb/)([^?]*)\??(.*)", address)
+        if address.startswith("usb-label://"):
+            found = label_device(address, devices)
+        elif usb:
+            path, serial = unquote(usb.group(1)), unquote(dict(o.partition("=")[::2] for o in usb.group(2).split("&")).get("serial", ""))
+            serial = "" if serial == "?" else serial
+            names = {model_key(path), model_key(path.partition("/")[2])} - {""}
+            # by its serial number, or by its model if one of the two serial numbers is not known
+            same = [d for d in devices if d["names"] & names]
+            found = next((d for d in devices if serial and d["serial"] == serial), next((d for d in same if not (serial and d["serial"])), None))
+            models[name] = lambda d, same=same, serial=serial: d in same or d["prints"] and not d["names"] and not (serial and d["serial"])
+        elif re.match(r"ipps?://(127\.0\.0\.1|localhost|\[::1\]):6\d{4}/", address):  # ipp-usb: a USB printer that needs no driver
+            names = {model_key(p["info"]), model_key(name)} - {""}
+            found = next((d for d in devices if d["ipp"] and d["names"] & names), None)
+            models[name] = lambda d: d["ipp"]
+        else:
+            continue
+        answers[name] = found is not None
+        if found:
+            taken.append(found["dev"])
+    for name, may_be in models.items():  # it may be a printer that no queue is known for: another one of its model, or one that tells no name
+        if not answers[name] and any(may_be(d) for d in devices if d["dev"] not in taken):
+            answers[name] = None
+    return answers
+
+
 # ------------------------------------------------------------------ new printers
 # install.sh sets up a USB printer, by hand or by itself when one is plugged in, and writes down how that goes.
 SETUP_FILE = os.environ.get("SETUP_FILE") or "/run/usb-wifi-print/setup.json"
 HOTPLUG_RULE = "/etc/udev/rules.d/71-usb-wifi-print-hotplug.rules"  # there while auto detect is on
-USB_DEVICES = "/sys/bus/usb/devices"
 SETUP_SHOWN_FOR = {"ready": 120, "silent": 900}  # seconds; the others as long as they are true
 
 
@@ -3109,7 +3232,10 @@ LABEL_COMMAND_TYPES = {"zpl", "tspl", "epl", "prn", "raw", "cmd", "bin", "txt"} 
 LABEL_TYPES = {"pdf"} | LABEL_IMAGE_TYPES | LABEL_COMMAND_TYPES | (OFFICE_TYPES if SOFFICE else set())
 LABEL_MAX_PAGES = 50
 LABEL_MAX_PIXELS = 40_000_000  # per label: a mistyped size must not use up the machine's memory
-LABEL_MARGIN_MM = 1.0          # kept free around the artwork, since labels shift a little in the printer
+# What is printed keeps this distance from the left / right and from the top / bottom edge. "4 inch" labels are often only
+# 100 mm wide, and printers print up to 2 mm beside the middle: a border nearer to the edge misses the paper.
+LABEL_MARGINS_MM = (4.0, 3.0)
+LABEL_EDGE_MM = 1.0            # artwork that already has the label's size may come this near to the edge: it keeps its pixels
 GHOSTSCRIPT = shutil.which("gs")
 MEDIA = ("gap", "mark", "continuous")
 INVERT = bytes(range(255, -1, -1))
@@ -3394,10 +3520,17 @@ def label_content(gray, s, w, h):
     return gray
 
 
+def label_margins(w_mm, h_mm):
+    """How far inside the edges of a label its border is, in millimetres: (left and right, top and bottom)."""
+    return min(LABEL_MARGINS_MM[0], max(1.5, 0.05 * w_mm)), min(LABEL_MARGINS_MM[1], max(1.5, 0.05 * h_mm))
+
+
 def fit_scale(size, w, h, dpi):
-    margin = round(LABEL_MARGIN_MM * dpi / 25.4)
-    scale = min(max(1, w - 2 * margin) / size[0], max(1, h - 2 * margin) / size[1])
-    if abs(scale - 1) <= 0.04 and size[0] <= w and size[1] <= h:
+    """How much larger or smaller artwork of this size gets on a label of w x h dots."""
+    px = dpi / 25.4
+    margin_x, margin_y = label_margins(w / px, h / px)
+    scale = min(max(1, w - 2 * margin_x * px) / size[0], max(1, h - 2 * margin_y * px) / size[1])
+    if scale <= 1.04 and size[0] <= w - 2 * LABEL_EDGE_MM * px and size[1] <= h - 2 * LABEL_EDGE_MM * px:
         return 1.0  # already label-sized (a PDF made for this label): keep its pixels, no resampling blur
     return scale
 
@@ -3491,28 +3624,7 @@ def label_pages(path, ext, s, w, h, dpi, tmp, runs=None):
     return [compose(label_content(gray, s, w, h), s, w, h, dpi) for gray in image_pages(path, ext, runs)]
 
 
-# ---- a label printer that is switched off, and jobs that did not get to their end
-def switched_on(address):
-    """Whether the label printer with this address is connected and switched on, by the same rules as usb-label, which
-    prints on it. None if this cannot be said."""
-    if not str(address).startswith("usb-label://") or not os.path.isdir(USB_DEVICES):
-        return None
-    options = dict(o.partition("=")[::2] for o in address.partition("?")[2].split("&"))
-    wanted, serials = unquote(options.get("serial", "")), []
-    for dev in os.listdir(USB_DEVICES):
-        if ":" not in dev and usb_value(dev, "idVendor") + ":" + usb_value(dev, "idProduct") == options.get("id"):
-            serials.append(usb_value(dev, "serial"))
-    return wanted in serials or len(serials) == 1 and not (wanted and serials[0])
-
-
-def usb_value(dev, name):
-    try:
-        with open(os.path.join(USB_DEVICES, dev, name), encoding="utf-8", errors="replace") as f:
-            return re.sub(r"[^\x00-\x7f]", "?", f.read().removesuffix("\n"))
-    except OSError:
-        return ""
-
-
+# ---- label jobs that did not get to their end
 def label_job_end(job):
     """How a label job ended that CUPS is done with: (status, what to say about it). One that was cut off is not sent again
     by itself: the printer forgets what it had not printed yet, so only the labels show where to go on."""
@@ -3679,11 +3791,11 @@ def test_page(printer, s, w, h, dpi, language):
 def draw_test_page(printer, s, w, h, dpi, language):
     px = dpi / 25.4
     h_mm = h / px
+    margin_x, margin_y = canvas_size(s, *label_margins(*canvas_size(s, w / px, h_mm)))  # those of the label, which Rotate may turn
     sheet = Image.new("L", (w, h), 255)
     d = ImageDraw.Draw(sheet)
     line = max(2, round(0.3 * px))
-    inset = round(1.5 * px)  # the border sits a little inside the edge, so a label that is a millimetre off still shows all four sides
-    d.rectangle([inset, inset, w - 1 - inset, h - 1 - inset], outline=0, width=line)
+    d.rectangle([round(margin_x * px), round(margin_y * px), w - 1 - round(margin_x * px), h - 1 - round(margin_y * px)], outline=0, width=line)
     for i in range(1, int(max(w, h) / px / 10) + 1):          # rulers: a tick every 10 mm, longer every 50 mm
         tick = round((6 if i % 5 == 0 else 3) * px)
         pos = round(i * 10 * px)
@@ -3693,35 +3805,35 @@ def draw_test_page(printer, s, w, h, dpi, language):
             d.line([0, pos, tick, pos], fill=0, width=line)
     cx = w // 2
     arrow = round(3.5 * px)
-    top = round(3.5 * px)
+    top = round((margin_y + 2) * px)
     d.polygon([(cx, top), (cx - arrow, top + round(arrow * 1.4)), (cx + arrow, top + round(arrow * 1.4))], fill=0)
     spec = "%s x %s mm - %d dpi - %s" % (mm_text(s["width_mm"]), mm_text(s["height_mm"]), dpi, LANGUAGES.get(language, "?"))
     if h_mm >= 70:
         lines = [("TOP", 6), ("Label test", 7), (printer, 4.5), (spec, 3.6),
                  ("The border should show on all four sides.", 3.2),
-                 ("Over two labels, or cut off? Set the label size.", 3.2),
-                 ("Upside down? Set Rotate to 180.", 3.2)]
+                 ("Not in the middle? Move it with the arrows on the page.", 3.2),
+                 ("Over two labels? Set the size of one label.", 3.2)]
     elif h_mm >= 35:
         lines = [("TOP", 5), ("Label test", 5), (spec, 3)]
     else:
         lines = [("TOP", 4), (spec, 3)]
     boxes = h_mm >= 70
     box = round(10 * px)
-    floor = h - (box + round(6 * px) if boxes else round(4 * px))
+    floor = h - round((margin_y + (12.5 if boxes else 1.5)) * px)
     y = top + arrow * 1.4 + 1.5 * px
     height = sum(size * px * 1.45 for _, size in lines)
     factor = min(1.0, (floor - y) / height) if height else 1.0
     for text, size in lines:
         font_px = max(8, round(size * px * factor))
         font = label_font(font_px)
-        while font_px > 8 and d.textlength(text, font=font) > w - 6 * px:  # shrink to fit the width
+        while font_px > 8 and d.textlength(text, font=font) > w - 2 * (margin_x + 1.5) * px:  # shrink to fit the width
             font_px -= 1
             font = label_font(font_px)
         d.text((cx - d.textlength(text, font=font) / 2, y), text, fill=0, font=font)
         y += size * px * 1.45 * factor
     if boxes:  # a solid square and a fine checkerboard: they show how dark and sharp the printing is
-        base = h - round(4 * px) - box
-        left = round(4 * px)
+        base = h - round((margin_y + 2) * px) - box
+        left = round((margin_x + 2) * px)
         d.rectangle([left, base, left + box, base + box], fill=0)
         cell = max(1, round(0.5 * px))
         left += box + round(3 * px)
@@ -3730,7 +3842,7 @@ def draw_test_page(printer, s, w, h, dpi, language):
                 if (r + c) % 2 == 0:
                     d.rectangle([left + c * cell, base + r * cell, left + (c + 1) * cell - 1, base + (r + 1) * cell - 1], fill=0)
         font = label_font(max(8, round(4 * px)))
-        d.text((w - round(4 * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
+        d.text((w - round((margin_x + 2) * px) - d.textlength("BOTTOM", font=font), base + box - round(4 * px)), "BOTTOM", fill=0, font=font)
     return sheet
 
 
@@ -3877,9 +3989,10 @@ def airline_barcode(v, number):
 class AirlineArt:
     """The air cargo label, laid out in millimetres of a 100 x 75 mm design and scaled to the label.
     What is the same on every label is drawn once; render() adds the barcode and the box number."""
-    BORDER = 1.5
-    RULES = (32.5, 43.5, 54.5, 65.5)  # the lines between the rows, in mm from the top of the design
-    SPLIT = 50.0                      # the line between the two columns of the middle rows
+    LEFT, TOP, RIGHT, BOTTOM = 4.0, 3.0, 96.0, 72.0  # the frame: see LABEL_MARGINS_MM
+    RULES = (32.2, 42.8, 53.4, 64.0)                 # the lines between the rows, in mm from the top of the design
+    SPLIT = 50.0                                     # the line between the two columns of the middle rows
+    TEXT_L, TEXT_R, TEXT_W = 6.3, 93.7, 87.4         # where text inside the frame begins and ends
 
     def __init__(self, v, cw, ch, dpi):
         self.v, self.cw, self.ch = v, cw, ch
@@ -3923,29 +4036,28 @@ class AirlineArt:
 
     def draw_frame(self):
         v, d = self.v, self.d
-        b = self.BORDER  # the frame sits the same distance inside every edge of the label
-        d.rectangle([round(self.x(b)), round(self.y(b)), round(self.x(100 - b)) - 1, round(self.y(75 - b)) - 1],
+        d.rectangle([round(self.x(self.LEFT)), round(self.y(self.TOP)), round(self.x(self.RIGHT)) - 1, round(self.y(self.BOTTOM)) - 1],
                     outline=0, width=max(1, round(0.5 * self.u)))
         for y in self.RULES:
-            self.hline(y, b, 100 - b)
+            self.hline(y, self.LEFT, self.RIGHT)
         self.vline(self.SPLIT, self.RULES[1], self.RULES[3])
         if v["name"]:
-            self.text(d, v["name"], 7.2, 50, 6.4, "c", True, 92, middle=True)
-        top, bottom = self.RULES[0], self.RULES[1]
-        self.text(d, "Air Waybill No.", 3.0, 3.8, (top + bottom) / 2, "l", False, middle=True)
+            self.text(d, v["name"], 6.8, 50, 7.7, "c", True, self.TEXT_W, middle=True)
+        middle = (self.RULES[0] + self.RULES[1]) / 2
+        self.text(d, "Air Waybill No.", 3.0, self.TEXT_L, middle, "l", False, middle=True)
         awb = "%s-%s %s" % (v["code"], v["awb"][:4], v["awb"][4:])
-        self.text(d, awb, 7.6, 96.2, (top + bottom) / 2, "r", True, 66, middle=True)
+        self.text(d, awb, 7.4, self.TEXT_R, middle, "r", True, 63, middle=True)
         for row, (left_caption, left_value, right_caption, right_value) in enumerate((
                 ("Destination", v["dest"], "Total No. of Pkts.", str(v["pieces"])),
                 ("Origin", v["origin"], "Total Weight (KGS)", v["weight"]))):
             y = self.RULES[1 + row]
-            for x, caption, value in ((3.8, left_caption, left_value), (self.SPLIT + 2.8, right_caption, right_value)):
+            for x, caption, value in ((self.TEXT_L, left_caption, left_value), (self.SPLIT + 2.6, right_caption, right_value)):
                 self.text(d, caption, 2.7, x, y + 1.3, "l", False)
-                self.text(d, value, 6.4, x, y + 4.6, "l", True, 43)
+                self.text(d, value, 6.2, x, y + 4.5, "l", True, 41)
         if v["hawb"]:
-            self.text(d, "HAWB No : " + v["hawb"], 3.1, 3.8, 66.9, "l", False, 92)
+            self.text(d, "HAWB No : " + v["hawb"], 3.1, self.TEXT_L, 65.0, "l", False, self.TEXT_W)
         if v["company"]:
-            self.text(d, v["company"], 3.8, 3.8, 70.0, "l", True, 55 if v["box"] else 92)
+            self.text(d, v["company"], 3.5, self.TEXT_L, 68.0, "l", True, 51 if v["box"] else self.TEXT_W)
 
     def render(self, number):
         """The label for box `number`, as a grayscale image of the whole canvas."""
@@ -3955,9 +4067,9 @@ class AirlineArt:
         data = airline_barcode(v, number)
         modules = code128c(data)
         # whole dots per module (sharp bars), as large as fits with the 10 module wide blank space either side that a barcode needs
-        module = max(1, int(96.0 * self.u // (len(modules) + 20)))
+        module = max(1, int((self.RIGHT - self.LEFT - 1) * self.u // (len(modules) + 20)))
         start = round(self.x(50) - len(modules) * module / 2)
-        top, bottom = round(self.y(11.8)), round(self.y(28.0))
+        top, bottom = round(self.y(11.9)), round(self.y(27.5))
         i = 0
         while i < len(modules):
             if modules[i] == "1":
@@ -3968,10 +4080,230 @@ class AirlineArt:
                 i = j
             else:
                 i += 1
-        self.text(d, data, 3.4, 50, 29.2, "c", False, 90)
+        self.text(d, data, 3.4, 50, 28.6, "c", False, 86)
         if v["box"]:
-            self.text(d, "BOX %d / %d" % (number, v["pieces"]), 3.8, 96.2, 70.0, "r", True, 38)
+            self.text(d, "BOX %d / %d" % (number, v["pieces"]), 3.5, self.TEXT_R, 68.0, "r", True, 34)
         return sheet
+
+
+# ---- To / From label (a shipping label: whom it goes to, whom it is from, the invoice, the number of the packet)
+# Drawn from one design: as a PDF (A4, landscape, one page for each packet) for a paper printer or to save, and as a bitmap
+# for a label printer and the preview.
+TOFROM_MAX_LABELS = 1000      # in one go
+TOFROM_PAGE, TOFROM_PAGE_MARGINS = (297.0, 210.0), (10.0, 10.0)  # A4, landscape
+TOFROM_FIELDS = (("to_name", "Consignee name", 100), ("to_address", "Consignee address", 300), ("from_name", "Shipper name", 100),
+                 ("from_address", "Shipper address", 300), ("invoice", "Invoice number", 40))
+MM_PER_POINT = 25.4 / 72
+
+# The fonts every PDF reader and printer has, so they need not be in the file: the widths of their characters (from space on,
+# in the order of Windows-1252, in thousandths of the size), which are needed to break and centre lines.
+HELVETICA_WIDTHS = {
+    False: (
+    "278 278 355 556 556 889 667 191 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 278 278 584 "
+    "584 584 556 1015 667 667 722 722 667 611 778 722 278 500 667 556 833 722 778 667 778 722 667 611 722 667 944 667 667 "
+    "611 278 278 278 469 556 333 556 556 500 556 556 278 556 556 222 222 500 222 833 556 556 556 556 333 500 278 556 500 "
+    "722 500 500 500 334 260 334 584 278 556 0 222 556 333 1000 556 556 333 1000 667 333 1000 0 611 0 0 222 222 333 333 "
+    "350 556 1000 333 1000 500 333 944 0 500 667 278 333 556 556 556 556 260 556 333 737 370 556 584 0 737 333 400 584 "
+    "333 333 333 556 537 278 333 333 365 556 834 834 834 611 667 667 667 667 667 667 1000 722 667 667 667 667 278 278 278 "
+    "278 722 722 778 778 778 778 778 584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 500 556 556 556 556 "
+    "278 278 278 278 556 556 556 556 556 556 556 584 611 556 556 556 556 500 556 500").split(),
+    True: (
+    "278 333 474 556 556 889 722 238 333 333 389 584 278 333 278 278 556 556 556 556 556 556 556 556 556 556 333 333 584 "
+    "584 584 611 975 722 722 722 722 667 611 778 722 278 556 722 611 833 722 778 667 778 722 667 611 722 667 944 667 667 "
+    "611 333 278 333 584 556 333 556 611 556 611 556 333 611 611 278 278 556 278 889 611 611 611 611 389 556 333 611 556 "
+    "778 556 556 500 389 280 389 584 278 556 0 278 556 500 1000 556 556 333 1000 667 333 1000 0 611 0 0 278 278 500 500 "
+    "350 556 1000 333 1000 556 333 944 0 500 667 278 333 556 556 556 556 280 556 333 737 370 556 584 0 737 333 400 584 "
+    "333 333 333 611 556 278 333 333 365 556 834 834 834 611 722 722 722 722 722 722 1000 722 667 667 667 667 278 278 278 "
+    "278 722 722 778 778 778 778 778 584 778 722 722 722 722 667 667 611 556 556 556 556 556 556 889 556 556 556 556 556 "
+    "278 278 278 278 611 611 611 611 611 611 611 584 611 611 611 611 611 556 611 556").split(),
+}
+
+
+def helvetica_length(text, size, bold):
+    return sum(int(HELVETICA_WIDTHS[bold][c - 32]) for c in text.encode("cp1252", "replace") if c >= 32) * size / 1000
+
+
+def liberation_length(text, size, bold):  # the font the bitmaps are drawn with (it has the same widths, as long as it is installed)
+    return label_font(200, bold).getlength(text) * size / 200
+
+
+def packet_range(text):
+    """"1-25/180" -> (1, 25, 180), "152/188" -> (152, 152, 188)."""
+    text = re.sub(r"\s+", "", str(text or "")).replace("\u2013", "-").replace("\u2014", "-")
+    m = re.fullmatch(r"([0-9]{1,7})(?:-([0-9]{1,7}))?/([0-9]{1,7})", text)
+    if not m:
+        raise LabelError("Enter the packets as 1-25/180 (packets 1 to 25 of 180) or 152/188 (just packet 152).")
+    first, last, total = int(m.group(1)), int(m.group(2) or m.group(1)), int(m.group(3))
+    if first < 1 or last < first or total < last:
+        raise LabelError("The packets do not add up: in 1-25/180 the first is 1 or more, the last is not smaller, and the total is not smaller than the last.")
+    if last - first >= TOFROM_MAX_LABELS:
+        raise LabelError("At most %d labels can be made at a time. Make %d-%d/%d first."
+                         % (TOFROM_MAX_LABELS, first, first + TOFROM_MAX_LABELS - 1, total))
+    return first, last, total
+
+
+def tofrom_values(form):
+    """The fields of the To / From label from a form, checked and tidied. A LabelError says what to fix."""
+    v = {}
+    for key, what, limit in TOFROM_FIELDS:
+        text = str(form.get(key) or "").replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+        for old, new in (("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-"), ("\xa0", " ")):
+            text = text.replace(old, new)
+        text = re.sub(r"[\x00-\x09\x0b-\x1f\x7f\xad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", "", text)
+        text = "\n".join(line.strip() for line in text.split("\n")).strip()
+        if "address" not in key:
+            text = re.sub(r"\s+", " ", text)
+        if not text:
+            raise LabelError("%s is empty." % what)
+        if len(text) > limit:
+            raise LabelError("%s can have up to %d characters." % (what, limit))
+        for c in text:
+            if c != "\n" and not c.encode("cp1252", "ignore"):
+                raise LabelError("%s contains “%s”, which cannot be printed. Write it with English letters." % (what, c))
+        v[key] = text
+    v["first"], v["last"], v["total"] = packet_range(form.get("packets"))
+    return v
+
+
+def wrapped(text, room, length):
+    """The lines of a text that are no longer than `room`: broken at spaces, and inside a word only if it needs more than a line."""
+    lines = []
+    for paragraph in text.split("\n"):
+        line = ""
+        for word in paragraph.split(" "):
+            if length(line + " " + word if line else word) <= room:
+                line = line + " " + word if line else word
+                continue
+            if line:
+                lines.append(line)
+            while len(word) > 1 and length(word) > room:
+                n = next(n for n in range(len(word) - 1, 0, -1) if n == 1 or length(word[:n]) <= room)
+                lines.append(word[:n])
+                word = word[n:]
+            line = word
+        lines.append(line)
+    return lines
+
+
+class ToFromDesign:
+    """Where everything on a To / From label goes, in millimetres from its top left corner. `parts` is what all labels of a job
+    share, packet(n) is what differs: ("frame" or "line", x0, y0, x1, y1, thickness, gray) and ("text", x, y of the baseline,
+    size, bold, gray, text). It is designed for A4 and scaled for a label, where the text is made larger if there is room."""
+    LINE = 1.18      # the height of a line of text, in sizes
+    ASCENT = 0.85    # from the top of a line to its baseline
+    CAPITALS = 0.716
+
+    def __init__(self, v, size, margins, length, on_label=False):
+        self.v, self.length, self.on_label = v, length, on_label
+        (w, h), (margin_x, margin_y) = size, margins
+        right, bottom = w - margin_x, h - margin_y
+        height = bottom - margin_y
+        u = self.u = min((right - margin_x) / 277, height / 190)  # what a millimetre of the A4 design is here
+        block, light = height * 70 / 190, 0 if on_label else 150 / 255  # (a label printer has no gray)
+        self.left, self.room, self.middle = margin_x + 8 * u, right - margin_x - 16 * u, w / 2
+        self.parts = [("frame", margin_x, margin_y, right, bottom, max(u, 0.35), 0)]
+        self.party("Consignee", v["to_name"], v["to_address"], margin_y, block)
+        self.party("Shipper / Exporter", v["from_name"], v["from_address"], margin_y + block, block)
+        foot = margin_y + 2 * block
+        for y in (margin_y + block, foot):
+            self.parts.append(("line", margin_x + 4 * u, y, right - 4 * u, y, max(u / 2, 0.25), light))
+        invoice, bigger = "INV. " + v["invoice"], 1.15 if on_label else 1
+        size = self.fitted(invoice, 28 * MM_PER_POINT * u * bigger)
+        self.parts.append(("text", self.left, foot + 14 * u + (size - 28 * MM_PER_POINT * u) * self.CAPITALS, size, True, 0, invoice))
+        self.number_size = self.fitted(self.number(v["last"]), 54 * MM_PER_POINT * u * (1.3 if on_label else 1))
+        self.number_y = bottom - 8 * u
+
+    def number(self, packet):
+        return "Pkt No. %d/%d" % (packet, self.v["total"])
+
+    def packet(self, packet):
+        text = self.number(packet)
+        return "text", self.middle - self.length(text, self.number_size, True) / 2, self.number_y, self.number_size, True, 0, text
+
+    def fitted(self, text, size):
+        width = self.length(text, size, True)
+        return size if width <= self.room else size * self.room / width
+
+    def party(self, title, name, address, top, height):
+        u = self.u
+        title_size = 16 * MM_PER_POINT * u * (1.25 if self.on_label else 1)
+        self.parts.append(("text", self.left, top + 3 * u + title_size * self.ASCENT, title_size, True, 0 if self.on_label else 90 / 255, title.upper()))
+        y = top + 12 * u + title_size - 16 * MM_PER_POINT * u
+        room = top + height - 3 * u - y
+        step = 30 if self.on_label else 20
+        while step >= 9:  # in steps of 5 %, down to 45 %
+            name_size, address_size = 30 * MM_PER_POINT * u * step / 20, 23 * MM_PER_POINT * u * step / 20
+            if self.on_label and address_size < 1.6:
+                break  # too small to read
+            names = wrapped(name, self.room, lambda text: self.length(text, name_size, True))
+            lines = wrapped(address, self.room, lambda text: self.length(text, address_size, False))
+            if (len(names) * name_size + len(lines) * address_size) * self.LINE <= room:
+                for size, bold, texts in ((name_size, True, names), (address_size, False, lines)):
+                    for text in texts:
+                        self.parts.append(("text", self.left, y + size * self.ASCENT, size, bold, 0, text))
+                        y += size * self.LINE
+                return
+            step -= 1
+        raise LabelError("The name and address of the %s are too long for the label. Shorten them or use fewer lines." % title.lower())
+
+
+def pdf_drawing(part, page_height):
+    """The PDF commands that draw one part of a ToFromDesign."""
+    if part[0] == "text":
+        _, x, y, size, bold, gray, text = part
+        text = re.sub(rb"[\x80-\xff]", lambda m: b"\\%03o" % m.group()[0], re.sub(rb"([\\()])", rb"\\\1", text.encode("cp1252"))).decode("ascii")
+        return "BT /F%d %.3f Tf %.3f g %.3f %.3f Td (%s) Tj ET\n" % (
+            2 if bold else 1, size / MM_PER_POINT, gray, x / MM_PER_POINT, (page_height - y) / MM_PER_POINT, text)
+    shape, x0, y0, x1, y1, thickness, gray = part
+    x0, y0, x1, y1 = x0 / MM_PER_POINT, (page_height - y0) / MM_PER_POINT, x1 / MM_PER_POINT, (page_height - y1) / MM_PER_POINT
+    path = "%.3f %.3f %.3f %.3f re S" % (x0, y1, x1 - x0, y0 - y1) if shape == "frame" else "%.3f %.3f m %.3f %.3f l S" % (x0, y0, x1, y1)
+    return "%.3f G %.3f w %s\n" % (gray, thickness / MM_PER_POINT, path)
+
+
+def tofrom_pdf(v):
+    """The labels as a PDF: A4 pages (landscape), one for each packet."""
+    design = ToFromDesign(v, TOFROM_PAGE, TOFROM_PAGE_MARGINS, helvetica_length)
+    width, height = TOFROM_PAGE
+    count, pdf = v["last"] - v["first"] + 1, PdfFile()
+    pdf.add(1, "<< /Type /Catalog /Pages 2 0 R >>")
+    pdf.add(2, "<< /Type /Pages /Kids [%s] /Count %d /MediaBox [0 0 %.2f %.2f] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>"
+            % (" ".join("%d 0 R" % (6 + 2 * i) for i in range(count)), count, width / MM_PER_POINT, height / MM_PER_POINT))
+    for number, font in ((3, "Helvetica"), (4, "Helvetica-Bold")):
+        pdf.add(number, "<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>" % font)
+    pdf.add(5, "<< >>", "".join(pdf_drawing(part, height) for part in design.parts).encode("ascii"))  # the same on every page
+    for i in range(count):
+        pdf.add(6 + 2 * i, "<< /Type /Page /Parent 2 0 R /Contents [5 0 R %d 0 R] >>" % (7 + 2 * i))
+        pdf.add(7 + 2 * i, "<< >>", pdf_drawing(design.packet(v["first"] + i), height).encode("ascii"))
+    return pdf.finished()
+
+
+class ToFromArt:
+    """To / From labels as grayscale images of cw x ch dots, for a label printer or (`page`) as they are on an A4 page.
+    `dots` are dots per millimetre. What is the same on every label is drawn once."""
+    def __init__(self, v, cw, ch, dots, margins, page=False):
+        self.design = ToFromDesign(v, (cw / dots, ch / dots), margins, liberation_length, not page)
+        self.dots, self.base = dots, Image.new("L", (cw, ch), 255)
+        for part in self.design.parts:
+            self.draw(self.base, part)
+
+    def draw(self, image, part):
+        d, dots = ImageDraw.Draw(image), self.dots
+        if part[0] == "text":
+            _, x, y, size, bold, gray, text = part
+            d.text((x * dots, y * dots), text, fill=round(gray * 255), font=label_font(max(6, round(size * dots)), bold), anchor="ls")
+            return
+        shape, x0, y0, x1, y1, thickness, gray = part
+        t = max(1, round(thickness * dots))
+        box = [round(x0 * dots - t / 2), round(y0 * dots - t / 2), round(x1 * dots - t / 2) + t - 1, round(y1 * dots - t / 2) + t - 1]
+        if shape == "frame":
+            d.rectangle(box, outline=round(gray * 255), width=t)
+        else:
+            d.rectangle(box, fill=round(gray * 255))
+
+    def render(self, packet):
+        image = self.base.copy()
+        self.draw(image, self.design.packet(packet))
+        return image
 
 
 # ---- sending
@@ -4192,6 +4524,82 @@ def api_airline_print():
     return jsonify(ok=True, job=job_id, labels=v["count"] * copies)
 
 
+def tofrom_sheets(v, s, w, h, dpi):
+    """To / From labels for a label printer, drawn one at a time. They are wide: on a tall label they are turned, unless Rotate says otherwise."""
+    s = {**s, "rotate": 270} if s["rotate"] == "auto" and h > w * 1.05 else s
+    dots = dpi / 25.4
+    art = ToFromArt(v, *canvas_size(s, w, h), dots, canvas_size(s, *label_margins(w / dots, h / dots)))
+    return (placed(lambda cw, ch, n=n: art.render(n), s, w, h, dpi) for n in range(v["first"], v["last"] + 1))
+
+
+def is_label_printer(name):
+    return isinstance(read_json(LABELS_FILE).get(name), dict)
+
+
+@app.route("/api/tofrom/preview", methods=["POST"])
+def api_tofrom_preview():
+    """The first label as a picture: as the chosen label printer prints it, else as an A4 page."""
+    try:
+        v = tofrom_values(request.form)
+        if Image is None:
+            raise LabelError("The preview needs the python3-pil package. Run install.sh again.")
+        if is_label_printer(request.form.get("printer")):
+            name, info, s, language, dpi, w, h = label_target(request.form)
+            picture = next(tofrom_sheets(v, s, w, h, dpi)).crop((0, 0, w, h))
+        else:
+            picture = ToFromArt(v, *(round(mm * 4) for mm in TOFROM_PAGE), 4, TOFROM_PAGE_MARGINS, page=True).render(v["first"])
+        buf = io.BytesIO()
+        picture.save(buf, "PNG")
+        buf.seek(0)
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    resp = send_file(buf, mimetype="image/png")
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.route("/api/tofrom/pdf", methods=["POST"])
+def api_tofrom_pdf():
+    try:
+        v = tofrom_values(request.form)
+        pdf = tofrom_pdf(v)
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    invoice = re.sub(r"[^A-Za-z0-9 ._()+-]+", "-", v["invoice"])
+    return attachment(send_file(pdf, mimetype="application/pdf"), "labels-%s_%d-%d.pdf" % (invoice, v["first"], v["last"]))
+
+
+@app.route("/api/tofrom", methods=["POST"])
+def api_tofrom_print():
+    printers, default = get_printers()
+    name = request.form.get("printer") or default or ""
+    if name not in printers:
+        return jsonify(error="That printer is not available any more. Reload the page."), 400
+    try:
+        v = tofrom_values(request.form)
+        title = "To/From label %s" % v["invoice"]
+        if is_label_printer(name):
+            name, info, s, language, dpi, w, h = label_target(request.form)
+            if Image is None:
+                raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
+            chunks = label_chunks(language, tofrom_sheets(v, s, w, h, dpi), w, h, s, 1)
+            job_id = send_label_chunks(name, chunks, title, numbers=[(v["first"], v["last"])], range_field="Packet range")
+            remember_settings(name, s)
+        else:
+            pdf = tofrom_pdf(v)
+            with tempfile.TemporaryDirectory(prefix="print-") as tmp:
+                path = os.path.join(tmp, "labels.pdf")
+                with open(path, "wb") as f:
+                    f.write(pdf.getbuffer())
+                job_id = submit(name, path, title, 1, "", SIDES["one"] if printer_details(name)["duplex"] else None, None, paper="A4")
+            recent_jobs.appendleft({"id": job_id, "printer": name, "name": title, "copies": 1, "time": time.strftime("%H:%M:%S")})
+    except LabelError as exc:
+        return jsonify(error=str(exc)), 400
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        return jsonify(error=str(exc)), 500
+    return jsonify(ok=True, job=job_id, labels=v["last"] - v["first"] + 1)
+
+
 # ------------------------------------------------------------------ scanning
 SCANIMAGE = shutil.which("scanimage")
 SCAN_ENABLED = bool(SCANIMAGE and Image)
@@ -4291,38 +4699,20 @@ def get_page(page_id):
 
 def jpegs_to_pdf(page_list):
     """A PDF with one scanned page per sheet. The JPEGs are embedded as they are (no re-encoding)."""
-    out = io.BytesIO()
-    offsets = {}
-
-    def obj(num, body):
-        offsets[num] = out.tell()
-        out.write(b"%d 0 obj\n" % num + body + b"\nendobj\n")
-
-    out.write(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
-    kids = " ".join("%d 0 R" % (3 + 3 * i) for i in range(len(page_list)))
-    obj(1, b"<< /Type /Catalog /Pages 2 0 R >>")
-    obj(2, ("<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(page_list))).encode())
+    pdf = PdfFile()
+    pdf.add(1, "<< /Type /Catalog /Pages 2 0 R >>")
+    pdf.add(2, "<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join("%d 0 R" % (3 + 3 * i) for i in range(len(page_list))), len(page_list)))
     for i, page in enumerate(page_list):
         with open(page["path"], "rb") as f:
             data = f.read()
-        num = 3 + 3 * i
+        number = 3 + 3 * i
         width, height = page["w"] * 72 / page["dpi"], page["h"] * 72 / page["dpi"]
-        obj(num, ("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R "
-                  "/Resources << /XObject << /Im0 %d 0 R >> >> >>" % (width, height, num + 1, num + 2)).encode())
-        draw = ("q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (width, height)).encode()
-        obj(num + 1, b"<< /Length %d >>\nstream\n" % len(draw) + draw + b"\nendstream")
-        obj(num + 2, ("<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s "
-                      "/BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n"
-                      % (page["w"], page["h"], "DeviceGray" if page["gray"] else "DeviceRGB", len(data))).encode()
-                     + data + b"\nendstream")
-    xref = out.tell()
-    count = 3 + 3 * len(page_list)
-    out.write(b"xref\n0 %d\n0000000000 65535 f \n" % count)
-    for num in range(1, count):
-        out.write(b"%010d 00000 n \n" % offsets[num])
-    out.write(b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (count, xref))
-    out.seek(0)
-    return out
+        pdf.add(number, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %.2f %.2f] /Contents %d 0 R /Resources << /XObject << /Im0 %d 0 R >> >> >>"
+                % (width, height, number + 1, number + 2))
+        pdf.add(number + 1, "<< >>", b"q %.2f 0 0 %.2f 0 0 cm /Im0 Do Q" % (width, height))
+        pdf.add(number + 2, "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /%s /BitsPerComponent 8 /Filter /DCTDecode >>"
+                % (page["w"], page["h"], "DeviceGray" if page["gray"] else "DeviceRGB"), data)
+    return pdf.finished()
 
 
 def attachment(resp, filename):
@@ -4341,10 +4731,15 @@ def index():
 def api_status():
     printers, default = get_printers()
     labels, saved = read_json(LABELS_FILE), read_json(LABEL_SETTINGS_FILE)
+    connected = connected_printers(printers)
     for name, p in printers.items():
-        if p["state"] == "idle" and isinstance(labels.get(name), dict) and switched_on(labels[name].get("address")) is False:
-            p.update(state="off", detail=p["detail"] or "What you print now waits until it is switched on.")
-    plist = [{"name": name, "info": p["info"], "state": p["state"], "detail": p["detail"],
+        if connected[name] is not False:
+            continue
+        if p["state"] == "idle":
+            p.update(state="off", detail=p["detail"] or "It is switched off or its USB cable is unplugged. What you print now waits until it is back.")
+        elif p["state"] in ("printing", "silent") and not isinstance(labels.get(name), dict):  # (usb-label says it by itself)
+            p.update(state="off", detail="A job is waiting for it. Switch it on and check its USB cable: then it prints by itself.")
+    plist = [{"name": name, "info": p["info"], "state": p["state"], "detail": p["detail"], "connected": connected[name],
               "default": name == default, **printer_details(name),
               "label": label_info(labels.get(name), saved.get(name))} for name, p in printers.items()]
     plist.sort(key=lambda p: (not p["default"], p["info"].lower()))  # default first, then by name
@@ -4383,7 +4778,7 @@ def api_print():
     uploads = [f for f in request.files.getlist("files") if f.filename]
     if not uploads:
         return jsonify(error="Choose a file first."), 400
-    if isinstance(read_json(LABELS_FILE).get(name), dict):
+    if is_label_printer(name):
         return print_labels({**request.form.to_dict(), "printer": name}, uploads)
     details = printer_details(name)
 
@@ -4534,595 +4929,1066 @@ __APP_PY__
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Print Server</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M11 13V7h10v6M9 13h14a2 2 0 0 1 2 2v6H7v-6a2 2 0 0 1 2-2zM11 19h10v6H11z' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Print server</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230a1b2e'/%3E%3Cg fill='none' stroke='%2343c2ad' stroke-width='2' stroke-linejoin='round'%3E%3Cpath d='M11 13V7h10v6M11 21H9a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2'/%3E%3Cpath d='M11 18h10v7H11z'/%3E%3C/g%3E%3C/svg%3E">
+<script>
+// The theme: the one chosen on this device, else the one the device prefers. Set here, before anything is drawn.
+(() => {
+  const dark = matchMedia("(prefers-color-scheme: dark)");
+  window.showTheme = () => {
+    let chosen = null;
+    try { chosen = localStorage.getItem("theme"); } catch (_) {}
+    document.documentElement.dataset.theme = ["light", "dark"].includes(chosen) ? chosen : dark.matches ? "dark" : "light";
+  };
+  showTheme();
+  if (dark.addEventListener) dark.addEventListener("change", showTheme);
+})();
+</script>
 <style>
+  /* The font is Geist (geist-font by Vercel, SIL Open Font License 1.1, openfontlicense.org), cut down to Latin letters, so that the page
+     looks the same on every device and needs no internet. */
+  @font-face { font-family: Geist; font-weight: 400; font-display: block; src: url("data:font/woff2;base64,\
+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") format("woff2"); }
+  @font-face { font-family: Geist; font-weight: 600; font-display: block; src: url("data:font/woff2;base64,\
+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\
+bX9L/C8G/s/KxyRzUn4g4aAA==") format("woff2"); }
+  /* Ink on paper with one accent. Color always means something: done, active, waiting, blocked or idle.
+     Two weights of text: 400, and 600 for what matters. Every text has a contrast of 4.5 or more in both themes. */
   :root {
-    --bg: #f4f6f8; --surface: #ffffff; --surface-2: #f8fafc; --hover: #f1f5f9;
-    --text: #0f172a; --text-2: #334155; --muted: #64748b; --line: #e2e8f0; --line-2: #cbd5e1;
-    --accent: #2563eb; --accent-hover: #1d4ed8; --accent-text: #ffffff;
-    --accent-soft: #eff6ff; --accent-ring: rgba(37, 99, 235, .25);
-    --ok: #16a34a; --ok-soft: #f0fdf4; --ok-text: #15803d;
-    --warn: #d97706; --warn-soft: #fffbeb; --warn-text: #b45309;
-    --bad: #dc2626; --bad-soft: #fef2f2; --bad-text: #b91c1c;
-    --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 1px 3px rgba(15, 23, 42, .06);
-    --radius: 14px; --radius-sm: 10px;
+    color-scheme: light;
+    --background: #ffffff; --foreground: #0a1b2e; --card: #ffffff;
+    --primary: #0a1b2e; --primary-hover: #3b4958; --primary-fg: #fafafa;
+    --muted: #f2f5f8; --muted-fg: #5c646e; --border: #dee2e8; --input: #dee2e8; --input-bg: transparent;
+    --brand: #16796a; --brand-bg: #ddf7f1; --ring: rgba(22, 121, 106, .5);
+    --blocked: #cc272e; --blocked-bg: #ffedeb; --waiting: #8c5e12; --waiting-bg: #fff1e1;
+    --active: #157297; --active-bg: #e4f5fe; --done: #11693c; --done-bg: #daf7e3; --idle: #53595f; --idle-bg: #eef1f5;
+    --invalid: rgba(231, 0, 11, .2); --shadow: 0 1px 2px rgba(10, 27, 46, .08);
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235c646e' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    --radius: 8px; --radius-md: 6px; --radius-sm: 4px;
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0b0f17; --surface: #111827; --surface-2: #0f1623; --hover: #182131;
-      --text: #e5e9f0; --text-2: #c5ccd8; --muted: #8b95a7; --line: #1f2937; --line-2: #334155;
-      --accent: #3b82f6; --accent-hover: #60a5fa; --accent-soft: rgba(59, 130, 246, .12); --accent-ring: rgba(59, 130, 246, .35);
-      --ok-soft: rgba(22, 163, 74, .15); --ok-text: #4ade80;
-      --warn-soft: rgba(217, 119, 6, .15); --warn-text: #fbbf24;
-      --bad-soft: rgba(220, 38, 38, .15); --bad-text: #f87171;
-      --shadow: none;
-    }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --background: #0a1420; --foreground: #f2f5f9; --card: #131e2a;
+    --primary: #e2e9f0; --primary-hover: #b9c0c8; --primary-fg: #0a1b2e;
+    --muted: #202a36; --muted-fg: #9ea5af; --border: #2b343f; --input: #37404a; --input-bg: rgba(255, 255, 255, .045);
+    --brand: #43c2ad; --brand-bg: #0e352e; --ring: rgba(67, 194, 173, .5);
+    --blocked: #fa766f; --blocked-bg: #47211e; --waiting: #fcb44c; --waiting-bg: #402c11;
+    --active: #4bb8e8; --active-bg: #0a303f; --done: #5bc083; --done-bg: #12301e; --idle: #999fa6; --idle-bg: #292c2f;
+    --invalid: rgba(255, 100, 103, .4); --shadow: none;
+    --chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239ea5af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
   }
   * { box-sizing: border-box; }
-  [hidden] { display: none !important; }  /* also for elements styled display:flex/grid */
-  html { -webkit-text-size-adjust: 100%; }
-  body { margin: 0; background: var(--bg); color: var(--text);
-         font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  [hidden] { display: none !important; }  /* also what is a grid or a flex box */
+  html { height: 100%; -webkit-text-size-adjust: 100%; font-synthesis-weight: none; }
+  body { margin: 0; height: 100vh; height: 100dvh; padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); display: flex; background: var(--background); color: var(--foreground);
+         font: 400 14px/20px Geist, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
          -webkit-font-smoothing: antialiased; }
-  button, input, select { font: inherit; color: inherit; }
+  h1, h2, h3, p, ul { margin: 0; padding: 0; }
+  h1, h2, h3 { font-size: 14px; font-weight: 600; }
+  ul { list-style: none; }
+  a { color: inherit; text-decoration: none; }
+  button, input, select, textarea { font: inherit; color: inherit; margin: 0; }
+  :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
   .sprite { position: absolute; width: 0; height: 0; overflow: hidden; }
-  .icon { width: 20px; height: 20px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8;
-          stroke-linecap: round; stroke-linejoin: round; }
+  .icon { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .small { font-size: 12px; line-height: 16px; }
+  .muted { color: var(--muted-fg); }
+  .wordmark { font-size: 14px; line-height: 14px; font-weight: 600; letter-spacing: .22em; text-transform: uppercase; white-space: nowrap; }
 
-  /* top bar */
-  .topbar { position: sticky; top: 0; z-index: 10; border-bottom: 1px solid var(--line);
-            background: color-mix(in srgb, var(--surface) 90%, transparent); backdrop-filter: saturate(1.4) blur(10px); }
-  .topbar-inner { max-width: 1120px; margin: 0 auto; padding: 12px 20px; display: flex; align-items: center;
-                  justify-content: space-between; gap: 16px; }
-  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
-  .logo { width: 36px; height: 36px; border-radius: 10px; background: var(--accent); color: #fff;
-          display: grid; place-items: center; flex: none; }
-  .brand-name { font-weight: 650; font-size: 16px; letter-spacing: -.01em; line-height: 1.25; }
-  .brand-sub { color: var(--muted); font-size: 13px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .conn { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); white-space: nowrap; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
-  .is-ok .dot { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
-  .is-warn .dot { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-soft); }
-  .is-bad .dot { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+  /* the frame: sections at the side (on a phone at the bottom), the page, what to do with it below */
+  .sidebar { display: none; width: 224px; flex: none; flex-direction: column; border-right: 1px solid var(--border); background: var(--card); }
+  .sidebar-head { height: 48px; flex: none; display: flex; align-items: center; padding: 0 16px; border-bottom: 1px solid var(--border); }
+  .nav { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 20px; padding: 12px 8px; }
+  .nav-title { padding: 0 8px 6px; font-size: 11px; line-height: 16px; font-weight: 400; letter-spacing: .05em; text-transform: uppercase; color: var(--muted-fg); }
+  .nav li + li { margin-top: 1px; }
+  .nav a { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--radius-md); transition: background-color .15s, color .15s; }
+  .nav a:hover { background: var(--muted); }
+  .nav a[aria-current] { background: var(--brand-bg); color: var(--brand); font-weight: 600; }
+  .sidebar-foot { display: block; flex: none; padding: 8px 12px; border-top: 1px solid var(--border); font-size: 12px; line-height: 16px; }
+  .sidebar-foot:hover { background: var(--muted); }
+  .sidebar-foot b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .frame { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .topbar { height: 48px; flex: none; display: flex; align-items: center; justify-content: space-between; padding: 0 8px 0 16px;
+            border-bottom: 1px solid var(--border); background: var(--card); }
+  .offline { flex: none; padding: 8px 16px; background: var(--blocked-bg); color: var(--blocked); }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .scroll { flex: 1; min-height: 0; overflow-y: auto; }
+  .page-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--background); }
+  .page-head h1 { font-size: 16px; line-height: 24px; }
+  .page-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 16px; }
+  .side { display: contents; }
+  .page-body.is-single { gap: 0; }
+  .area-label { order: 3; } .area-preview { order: 2; } .area-jobs { order: 4; } .area-form { order: 1; }
+  .tabbar { flex: none; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); padding: 0 4px env(safe-area-inset-bottom);
+            border-top: 1px solid var(--border); background: var(--card); }
+  .tabbar a { display: grid; justify-items: center; align-content: center; gap: 3px; height: 52px; font-size: 11px; line-height: 14px; color: var(--muted-fg); white-space: nowrap; }
+  .tabbar .icon { width: 20px; height: 20px; }
+  .tabbar a[aria-current] { color: var(--brand); font-weight: 600; }
+  .actionbar { flex: none; display: grid; gap: 10px; padding: 10px 16px; border-top: 1px solid var(--border); background: var(--card); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-  /* layout */
-  .layout { max-width: 1120px; margin: 0 auto; padding: 24px 20px 56px; display: grid; gap: 20px;
-            grid-template-columns: minmax(0, 1fr); }
-  .col-main, .col-side { display: grid; gap: 20px; min-width: 0; align-content: start; }
-  @media (min-width: 960px) {
-    .layout { grid-template-columns: minmax(0, 1fr) 360px; align-items: start; }
-  }
-
-  /* cards */
-  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius);
-          box-shadow: var(--shadow); padding: 20px; min-width: 0; }
-  .card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-  .card-head h2 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
-  .card-meta { color: var(--muted); font-size: 13px; text-align: right; min-width: 0;
-               overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .card-meta strong { color: var(--text-2); font-weight: 600; }
-  .card-text { color: var(--muted); font-size: 14px; margin: -6px 0 14px; }
-  .empty { color: var(--muted); font-size: 14px; padding: 18px; text-align: center;
-           border: 1px dashed var(--line-2); border-radius: var(--radius-sm); margin: 0; }
-
-  /* printers */
-  .printer-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); }
-  .printer { position: relative; display: flex; gap: 12px; padding: 14px; cursor: pointer;
-             border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
-             transition: border-color .15s, background-color .15s, box-shadow .15s; }
-  .printer:hover { border-color: var(--line-2); background: var(--hover); }
-  .printer input { position: absolute; opacity: 0; pointer-events: none; }
-  .printer.is-selected { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
-  .printer:has(input:focus-visible) { box-shadow: inset 0 0 0 1px var(--accent), 0 0 0 4px var(--accent-ring); }
-  .printer-icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; flex: none;
-                  background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); }
-  .printer.is-selected .printer-icon { color: var(--accent); }
-  .printer-body { flex: 1; min-width: 0; display: grid; gap: 5px; align-content: start; }
-  .printer-name { font-weight: 600; padding-right: 26px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .printer-tags { display: flex; flex-wrap: wrap; gap: 6px; }
-  .tag { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 20px; padding: 0 8px;
-         border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); color: var(--text-2); white-space: nowrap; }
-  .swatch { width: 10px; height: 10px; border-radius: 50%; background: conic-gradient(#06b6d4, #ec4899, #facc15, #06b6d4); }
-  .swatch.mono { background: var(--text-2); }
-  .printer-status { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
-  .printer-detail { font-size: 12.5px; line-height: 1.4; color: var(--warn-text); }
-  .printer.is-bad .printer-detail { color: var(--bad-text); }
-  .check { position: absolute; top: 12px; right: 12px; width: 20px; height: 20px; border-radius: 50%;
-           border: 1.5px solid var(--line-2); background: var(--surface); color: transparent; display: grid; place-items: center; }
-  .check .icon { width: 12px; height: 12px; stroke-width: 3; }
-  .printer.is-selected .check { background: var(--accent); border-color: var(--accent); color: #fff; }
-
-  /* upload */
-  .dropzone { display: grid; justify-items: center; gap: 6px; text-align: center; padding: 28px 16px; cursor: pointer;
-              border: 1.5px dashed var(--line-2); border-radius: var(--radius-sm); background: var(--surface-2); color: var(--muted);
-              transition: border-color .15s, background-color .15s; }
-  .dropzone:hover, .dropzone.is-over { border-color: var(--accent); background: var(--accent-soft); }
-  .dropzone:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
-  .drop-icon { width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; margin-bottom: 4px;
-               background: var(--surface); border: 1px solid var(--line); color: var(--accent); }
-  .dropzone strong { color: var(--accent); font-weight: 600; }
-  .dropzone small { font-size: 12.5px; }
-  .file-list { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 8px; }
-  .file-list:empty { display: none; }
-  .file { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px;
-          border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
-  .file > .icon { color: var(--muted); }
-  .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .file-size { color: var(--muted); font-size: 13px; white-space: nowrap; }
-
-  /* form fields */
-  .fields { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 18px; }
-  .field { display: grid; gap: 6px; min-width: 0; align-content: start; }
-  .field-copies { width: 110px; }
-  .field-pages { width: 170px; }
-  .field-sides { width: 230px; }
-  .field-label { font-size: 13px; font-weight: 500; color: var(--text-2); }
-  .field input, .field select { width: 100%; height: 40px; padding: 0 12px; border: 1px solid var(--line-2);
-                                border-radius: 10px; background: var(--surface); color: var(--text);
-                                transition: border-color .15s, box-shadow .15s; }
-  .field input::placeholder { color: var(--muted); }
-  .field input:focus, .field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
-  .field input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
-  .segmented { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; padding: 3px; height: 40px;
-               background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 10px; }
-  .segmented label, .segmented button { position: relative; display: grid; place-items: center; padding: 0 12px; border: 0;
-               border-radius: 7px; background: transparent; font-size: 13.5px; color: var(--text-2); cursor: pointer; white-space: nowrap; }
-  .segmented input { position: absolute; opacity: 0; pointer-events: none; }
-  .segmented .is-checked { background: var(--surface); color: var(--text); font-weight: 600;
-                           box-shadow: 0 1px 2px rgba(15, 23, 42, .12), 0 0 0 1px var(--line); }
-  .segmented label:has(input:focus-visible), .segmented button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
+  /* sections of a form */
+  .section { padding: 20px 0; border-top: 1px solid var(--border); }
+  .section.is-first { padding-top: 0; border-top: 0; }
+  .section-head { margin-bottom: 12px; }
+  .section-head.is-row { display: flex; align-items: center; justify-content: space-between; height: 20px; }
+  .section-head p { margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--muted-fg); }
+  .grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr); align-items: start; }
+  .grid.is-three { grid-template-columns: repeat(2, minmax(0, 1fr)); }  /* three, where there is room */
+  .is-three > .is-wide, .span-all { grid-column: 1 / -1; }
+  .section > .grid + .grid, .section > .grid + .checks, .section > .checks + *, .section > .grid + details, .section > * + .label-actions { margin-top: 16px; }
+  .field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .field-label { line-height: 14px; }
+  .hint { font-size: 12px; line-height: 16px; color: var(--muted-fg); }
+  .input { display: block; width: 100%; min-width: 0; height: 40px; padding: 4px 10px; border: 1px solid var(--input); border-radius: var(--radius);
+           background: var(--input-bg); font-size: 16px; outline: none; transition: border-color .15s, box-shadow .15s; }
+  textarea.input { height: auto; min-height: 104px; padding: 8px 10px; line-height: 20px; resize: vertical; }
+  select.input { padding: 4px 28px 4px 10px; appearance: none; -webkit-appearance: none; text-overflow: ellipsis;
+                 background: var(--background) var(--chevron) no-repeat right 8px center / 16px; }
+  .input::placeholder { color: var(--muted-fg); opacity: 1; }
+  .input:focus { border-color: var(--brand); box-shadow: 0 0 0 3px var(--ring); }
+  .input[aria-invalid="true"] { border-color: var(--blocked); box-shadow: 0 0 0 3px var(--invalid); }
+  .checks { display: grid; gap: 12px; }
+  .checks.is-row { display: flex; flex-wrap: wrap; gap: 12px 24px; }
+  .check { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 0 8px; cursor: pointer; }
+  .check input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--brand); }
+  .check .hint { grid-column: 2; }
+  .size-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px; color: var(--muted-fg); }
+  .size-pair .input { color: var(--foreground); }
+  .stepper { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; }
+  .stepper .input { text-align: center; }
+  details summary { width: max-content; cursor: pointer; border-radius: var(--radius-sm); }
+  details .grid { margin-top: 16px; }
+  .tabs { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; height: 40px; padding: 3px; border-radius: var(--radius); background: var(--muted); }
+  .tabs label, .tabs button { position: relative; display: grid; place-items: center; padding: 0 12px; border: 1px solid transparent; border-radius: var(--radius-md);
+                              background: none; color: var(--muted-fg); white-space: nowrap; cursor: pointer; transition: color .15s, background-color .15s; }
+  .tabs .is-checked { background: var(--background); color: var(--foreground); box-shadow: var(--shadow); }
+  :root[data-theme="dark"] .tabs .is-checked { border-color: var(--input); }
+  .tabs input { position: absolute; opacity: 0; pointer-events: none; }
+  .tabs input:focus-visible + span { outline: 2px solid var(--brand); outline-offset: 5px; border-radius: 2px; }
 
   /* buttons */
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 40px; padding: 0 18px;
-         border-radius: 10px; border: 1px solid transparent; font-weight: 600; font-size: 14.5px; cursor: pointer;
-         white-space: nowrap; transition: background-color .15s, border-color .15s, box-shadow .15s; }
-  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
-  .btn:disabled { opacity: .5; cursor: not-allowed; }
-  .btn-primary { background: var(--accent); color: var(--accent-text); }
-  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
-  .btn-secondary { background: var(--surface); border-color: var(--line-2); color: var(--text); }
-  .btn-secondary:hover:not(:disabled) { background: var(--hover); }
-  .btn-sm { height: 34px; padding: 0 12px; font-size: 13px; }
-  .btn-sm .icon { width: 16px; height: 16px; }
-  .icon-btn { width: 32px; height: 32px; display: grid; place-items: center; flex: none; border: 0; border-radius: 8px;
-              background: transparent; color: var(--muted); cursor: pointer; }
-  .icon-btn:hover { background: var(--hover); color: var(--bad-text); }
-  .icon-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
-  .icon-btn .icon { width: 16px; height: 16px; }
-  .link-btn { border: 0; background: none; padding: 0; font-size: 12.5px; font-weight: 600; color: var(--bad-text); cursor: pointer; }
-  .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 20px; }
-  .actions .btn-primary { min-width: 150px; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 40px; padding: 0 12px; border: 1px solid transparent;
+         border-radius: var(--radius); background: none; white-space: nowrap; cursor: pointer; user-select: none; -webkit-user-select: none;
+         transition: background-color .15s, border-color .15s, box-shadow .15s; }
+  .btn:focus-visible { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--ring); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: default; }
+  .btn-primary { background: var(--primary); color: var(--primary-fg); }
+  .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+  .btn-outline { border-color: var(--input); background: var(--background); }
+  .btn-outline:hover:not(:disabled), .btn-ghost:hover:not(:disabled) { background: var(--muted); }
+  .btn-icon { width: 40px; padding: 0; }
+  .btn-sm { height: 32px; padding: 0 10px; font-size: 13px; border-radius: var(--radius-md); }
+  .btn-sm.btn-icon { width: 32px; padding: 0; }
 
-  /* label printers */
-  .tag.is-label { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
-  .label-panel { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 22px; align-items: start;
-                 margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--line); }
-  .label-preview { display: grid; gap: 10px; justify-items: center; }
-  .label-sheet { --ar: .667; position: relative; display: grid; place-items: center; overflow: hidden;
-                 width: min(100%, calc(300px * var(--ar))); aspect-ratio: var(--ar); background: #fff; color: #64748b;
-                 border: 1px solid var(--line-2); border-radius: 3px;
-                 box-shadow: var(--shadow), 0 8px 20px rgba(15, 23, 42, .10); }
-  .label-sheet img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
-  .label-sheet.is-busy img { opacity: .45; }
-  .label-sheet-text { padding: 12px; text-align: center; font-size: 12.5px; line-height: 1.45; }
-  .label-caption { margin: 0; font-size: 12.5px; color: var(--muted); text-align: center; }
-  .label-options > .fields:first-child { margin-top: 0; }
-  .field-size { width: 190px; }
-  .field-custom { width: 190px; }
-  .field-media { width: 220px; }
-  .field-dark, .field-rotate { width: 170px; }
-  .field-gap { width: 110px; }
-  .pair { display: flex; align-items: center; gap: 8px; color: var(--muted); }
-  .toggles { display: flex; flex-wrap: wrap; gap: 10px 22px; margin-top: 16px; }
-  .toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--text-2); cursor: pointer; }
-  .toggle input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
-  .advanced { margin-top: 16px; }
-  .advanced summary { cursor: pointer; width: max-content; font-size: 13px; font-weight: 600; color: var(--text-2); border-radius: 6px; }
-  .advanced summary:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-ring); }
-  .advanced .fields { margin-top: 12px; }
-  .label-hint { margin: 14px 0 0; padding: 10px 12px; border-radius: 10px; font-size: 13.5px; background: var(--surface-2); color: var(--text-2); }
-  .label-hint.is-warn { background: var(--warn-soft); color: var(--warn-text); }
-  .label-hint[hidden] { display: none; }
-  .field-shift { width: 150px; }
-  .help { margin: 0; flex-basis: 100%; font-size: 13px; line-height: 1.45; color: var(--muted); }
+  /* what the page says */
+  .badge { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: var(--radius-md); font-size: 12px; line-height: 16px; font-weight: 600; white-space: nowrap; }
+  .is-done { background: var(--done-bg); color: var(--done); } .is-active { background: var(--active-bg); color: var(--active); }
+  .is-waiting { background: var(--waiting-bg); color: var(--waiting); } .is-blocked { background: var(--blocked-bg); color: var(--blocked); }
+  .is-idle { background: var(--idle-bg); color: var(--idle); }
+  .notice { padding: 8px 12px; border-radius: var(--radius-md); background: var(--muted); white-space: pre-line; overflow-wrap: anywhere; }
+  .notice.is-ok { background: var(--done-bg); color: var(--done); }
+  .notice.is-bad { background: var(--blocked-bg); color: var(--blocked); }
+  .notice.is-warn { background: var(--waiting-bg); color: var(--waiting); }
+  .setup { display: grid; gap: 8px; padding: 16px 16px 0; }
+  .setup:empty { display: none; }
+  .empty { padding: 24px 16px; border: 1px dashed var(--border); border-radius: var(--radius); text-align: center; color: var(--muted-fg); }
+  .empty b { display: block; margin-bottom: 4px; font-weight: 600; color: var(--foreground); }
+  .actionbar .notice { max-height: 30vh; overflow-y: auto; }
+  .target { font-size: 12px; line-height: 16px; color: var(--muted-fg); }
+  .target.is-away { color: var(--waiting); }
+  .progress { height: 4px; overflow: hidden; border-radius: 2px; background: var(--muted); }
+  .progress-bar { width: 0; height: 100%; background: var(--brand); transition: width .2s; }
 
-  /* air cargo label */
-  .mode { margin: 0 0 16px; }
-  .airline .fields { margin-top: 14px; }
-  .airline .fields:first-child { margin-top: 0; }
-  .airline .toggles { margin-top: 16px; }
-  .airline .help { margin-top: 10px; }
-  .field-code { width: 100px; }
-  .field-airline { flex: 1 1 200px; }
-  .field-awb { width: 200px; }
-  .field-port { width: 130px; }
-  .field-num { width: 140px; }
-  .field-hawb { width: 210px; }
-  .field-company { flex: 1 1 240px; }
-  .field-count { width: 200px; }
+  /* printers */
+  .printers { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+  .printer { position: relative; display: block; cursor: pointer; }
+  .printer input { position: absolute; opacity: 0; pointer-events: none; }
+  .printer-box, .device { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 2px 10px; align-content: start; align-items: start; padding: 10px 12px; }
+  .printer-box { height: 100%; border: 1px solid var(--border); border-radius: var(--radius); transition: background-color .15s, border-color .15s; }
+  .printer:hover .printer-box { background: var(--muted); }
+  .printer.is-selected .printer-box { border-color: var(--brand); box-shadow: inset 0 0 0 1px var(--brand); }
+  .printer input:focus-visible + .printer-box { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .printer .icon, .device .icon { margin-top: 2px; }
+  .printer-name { font-weight: 600; overflow-wrap: anywhere; }
+  .printer-meta, .printer-detail { grid-column: 2 / -1; font-size: 12px; line-height: 16px; color: var(--muted-fg); overflow-wrap: anywhere; }
+  .printer-detail.is-problem { color: var(--blocked); }
 
-  /* feedback */
-  .progress { height: 6px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
-  .progress-bar { width: 0; height: 100%; background: var(--accent); transition: width .2s; }
-  .notice { margin-top: 14px; padding: 10px 12px; border-radius: 10px; font-size: 14px; white-space: pre-line;
-            background: var(--surface-2); color: var(--text-2); }
-  .notice.is-ok { background: var(--ok-soft); color: var(--ok-text); }
-  .notice.is-bad { background: var(--bad-soft); color: var(--bad-text); }
+  /* files */
+  .dropzone { display: grid; justify-items: center; gap: 10px; padding: 24px 16px; border: 1px dashed var(--input); border-radius: var(--radius); text-align: center;
+              cursor: pointer; transition: border-color .15s, background-color .15s; }
+  .dropzone:hover { border-color: var(--brand); }
+  .dropzone.is-over { border-color: var(--brand); background: var(--brand-bg); }
+  .list { border: 1px solid var(--border); border-radius: var(--radius); }
+  .list > li + li { border-top: 1px solid var(--border); }
+  .files { margin-top: 12px; }
+  .files:empty { display: none; }
+  .dropzone .icon { color: var(--muted-fg); }
+  .dropzone b { font-weight: 600; }
+  .file { display: flex; align-items: center; gap: 10px; padding: 4px 4px 4px 12px; }
+  .file .icon { color: var(--muted-fg); }
+  .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #file-fields { margin-top: 16px; }
+
+  /* the preview */
+  .preview-head { display: flex; align-items: center; justify-content: space-between; height: 20px; margin-bottom: 12px; }
+  .label-sheet { --ar: 1.333; position: relative; display: grid; place-items: center; overflow: hidden; width: min(100%, calc(420px * var(--ar)), 420px);
+                 aspect-ratio: var(--ar); background: #ffffff; color: #5c646e; border: 1px solid var(--input); border-radius: 2px; }
+  .label-sheet img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
+  .label-sheet.is-busy img { opacity: .5; }
+  .label-sheet-text { max-width: 280px; padding: 12px; text-align: center; font-size: 12px; line-height: 16px; }
+  .label-caption { margin-top: 8px; font-size: 12px; line-height: 16px; color: var(--muted-fg); }
+  .area-preview .notice { margin-top: 12px; font-size: 12px; line-height: 16px; }
+  dialog { width: min(1000px, calc(100vw - 32px)); max-height: calc(100vh - 32px); padding: 0; overflow: auto; border: 1px solid var(--border); border-radius: 11px;
+           background: var(--card); color: var(--foreground); }
+  dialog::backdrop { background: rgba(10, 20, 32, .5); }
+  .dialog-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 8px 8px 16px; }
+  dialog img { display: block; max-width: calc(100% - 32px); max-height: calc(100vh - 112px); margin: 0 auto 16px; background: #ffffff; border: 1px solid var(--border); }
 
   /* jobs */
-  .job-list { list-style: none; margin: 0; padding: 0; }
-  .job { display: flex; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); }
-  .job:first-child { border-top: 0; padding-top: 0; }
-  .job-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; flex: none;
-              background: var(--surface-2); border: 1px solid var(--line); color: var(--muted); }
-  .job-icon .icon { width: 17px; height: 17px; }
-  .job-main { flex: 1; min-width: 0; display: grid; }
-  .job-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .job-meta { color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .job-note { margin-top: 4px; color: var(--bad-text); font-size: 13px; line-height: 1.45; }
-  .job-side { display: grid; justify-items: end; gap: 2px; }
-  .pill { font-size: 12px; font-weight: 600; line-height: 20px; padding: 0 8px; border-radius: 999px; white-space: nowrap; }
-  .pill.is-warn { background: var(--warn-soft); color: var(--warn-text); }
-  .pill.is-ok { background: var(--ok-soft); color: var(--ok-text); }
-  .pill.is-bad { background: var(--bad-soft); color: var(--bad-text); }
-  .pill.is-off { background: var(--surface-2); color: var(--muted); border: 1px solid var(--line); line-height: 18px; }
-  .empty-line { color: var(--muted); font-size: 14px; }
+  #all-jobs { margin-top: 8px; }
+  .job { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; padding: 8px 12px; }
+  .job-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-meta { font-size: 12px; line-height: 16px; color: var(--muted-fg); font-variant-numeric: tabular-nums lining-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .job-note { grid-column: 1 / -1; font-size: 12px; line-height: 16px; color: var(--blocked); }
+  .job .btn { height: 24px; padding: 0 8px; justify-self: end; font-size: 12px; }
 
-  /* addresses */
-  .addr-list { list-style: none; margin: 14px 0 0; padding: 0; display: grid; gap: 14px; }
-  .addr-name { font-size: 13px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
-  .addr-row { display: flex; gap: 8px; align-items: center; }
-  .addr-row code { flex: 1; min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line);
-                   font: 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+  /* addresses for other devices */
+  .addr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; align-items: center; margin-top: 16px; }
+  .addr-name { grid-column: 1 / -1; }
+  .addr code { padding: 8px 10px; border-radius: var(--radius); background: var(--muted); font: 12px/16px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 
-  /* scanning */
-  .scan-pages { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 12px;
-                grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+  /* scanned pages */
+  .scan-pages { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); margin-top: 16px; }
   .scan-pages:empty { display: none; }
-  .scan-page { border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: var(--surface-2); }
-  .scan-page img { display: block; width: 100%; aspect-ratio: 210 / 297; object-fit: contain; background: #fff; }
-  .scan-page-bar { display: flex; align-items: center; gap: 2px; padding: 2px 2px 2px 10px; font-size: 12.5px;
-                   color: var(--muted); border-top: 1px solid var(--line); }
+  .scan-page { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
+  .scan-page img { display: block; width: 100%; aspect-ratio: 210 / 297; object-fit: contain; background: #ffffff; }
+  .scan-page-bar { display: flex; align-items: center; padding: 2px 2px 2px 10px; border-top: 1px solid var(--border); font-size: 12px; }
   .scan-page-bar span { flex: 1; }
-  .scan-page-bar a { color: var(--accent); font-weight: 600; text-decoration: none; padding: 4px 6px; border-radius: 6px; }
-  .scan-page-bar a:hover { background: var(--hover); }
 
-  @media (max-width: 560px) {
-    .topbar-inner { padding: 10px 16px; }
-    .conn-text { display: none; }
-    .layout { padding: 16px 16px 40px; gap: 16px; }
-    .col-main, .col-side { gap: 16px; }
-    .card { padding: 16px; }
-    .field-copies, .field-pages { width: calc(50% - 7px); }
-    .field-color, .field-sides, .field-scan { width: 100%; }
-    .label-panel { grid-template-columns: minmax(0, 1fr); }
-    .field-size, .field-custom, .field-media, .field-dark, .field-rotate { width: 100%; }
-    .field-dark, .field-rotate { width: calc(50% - 7px); }
-    .field-code, .field-port, .field-num, .field-shift { width: calc(50% - 7px); }
-    .field-awb, .field-hawb, .field-count { width: 100%; }
-    .mode .segmented { width: 100%; }
-    .segmented { display: grid; }
-    .actions .btn-primary { flex: 1; }
+  @media (max-width: 899.98px) {
+    .actionbar .btn-primary { flex: 1 1 160px; }
+    .target { flex-basis: 100%; }
+    .field .tabs, .section > .tabs { display: grid; }
   }
+  @media (min-width: 640px) {
+    .grid:not(.is-stack) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .grid.is-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .is-three > .is-wide { grid-column: auto; }
+    .printers { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (min-width: 900px) {
+    .sidebar { display: flex; }
+    .tabbar, .topbar .wordmark { display: none; }
+    .topbar { justify-content: flex-end; padding: 0 16px; }
+    .page-head { position: sticky; top: 0; z-index: 1; padding: 16px 24px; }
+    .page-body { padding: 24px; }
+    .setup { padding: 24px 24px 0; }
+    .actionbar { padding: 12px 24px; }
+    .offline { padding: 8px 24px; }
+  }
+  @media (min-width: 900px) and (pointer: fine) {  /* with a mouse, everything can be a little smaller */
+    .input { height: 32px; font-size: 14px; }
+    .btn, .tabs { height: 32px; }
+    .btn-icon { width: 32px; }
+    .btn-sm { height: 28px; }
+    .btn-sm.btn-icon { width: 28px; }
+    .actionbar .btn { height: 36px; }
+    .actionbar .btn-primary { min-width: 144px; }
+  }
+  @media (max-width: 1099.98px) {
+    .area-label .section { padding: 0; border-top: 0; }
+    .area-form > .section:last-child, .area-form > div:not([hidden]) > .section:last-child { padding-bottom: 0; }
+    .area-preview, .area-label, .area-jobs { padding-top: 20px; border-top: 1px solid var(--border); }
+  }
+  @media (min-width: 1100px) {
+    .page-body.has-side { grid-template-columns: minmax(0, 56rem) 320px; grid-template-rows: auto 1fr; gap: 0 32px; }
+    .page-body.is-single { grid-template-columns: minmax(0, 56rem); }
+    .has-side .area-form { grid-column: 1; grid-row: 1; }
+    .has-side .area-label { grid-column: 1; grid-row: 2; }
+    .has-side .side { display: grid; gap: 24px; align-content: start; grid-column: 2; grid-row: 1 / 3; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
+<!-- The icons are from Lucide (lucide.dev). ISC License, Copyright (c) 2026 Lucide Icons and Contributors: Permission to use, copy, modify,
+  and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this
+  permission notice appear in all copies. THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE
+  INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR
+  CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+  OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+  Some of them come from Feather. The MIT License, Copyright (c) 2013-present Cole Bemis: Permission is hereby granted, free of charge, to any
+  person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction,
+  including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and
+  to permit persons to whom the Software is furnished to do so, subject to the following conditions: The above copyright notice and this
+  permission notice shall be included in all copies or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY
+  OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+  NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+  OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE. -->
 <svg class="sprite" aria-hidden="true">
-  <symbol id="i-printer" viewBox="0 0 24 24"><path d="M7 9V3h10v6"/><path d="M7 18H5a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M7 14h10v7H7z"/></symbol>
-  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4"/><path d="m7 9 5-5 5 5"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
-  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
-  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4.5A1.5 1.5 0 0 1 3 13.5v-9A1.5 1.5 0 0 1 4.5 3h9A1.5 1.5 0 0 1 15 4.5V5"/></symbol>
-  <symbol id="i-label" viewBox="0 0 24 24"><path d="M3 3h8.5L21 12.5 12.5 21 3 11.5z"/><circle cx="7.5" cy="7.5" r="1.3"/></symbol>
-  <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/><path d="M7 12h10"/></symbol>
+  <symbol id="i-file-text" viewBox="0 0 24 24"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+  <symbol id="i-plane" viewBox="0 0 24 24"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2"/></symbol>
+  <symbol id="i-package" viewBox="0 0 24 24"><path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><polyline points="3.29 7 12 12 20.71 7"/><path d="m7.5 4.27 9 5.15"/></symbol>
+  <symbol id="i-scan-line" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></symbol>
+  <symbol id="i-printer" viewBox="0 0 24 24"><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><path d="M6 9V3a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v6"/><rect x="6" y="14" width="12" height="8" rx="1"/></symbol>
+  <symbol id="i-tag" viewBox="0 0 24 24"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5" fill="currentColor"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m17 8-5-5-5 5"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+  <symbol id="i-maximize-2" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/></symbol>
+  <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
 </svg>
 
-<header class="topbar">
-  <div class="topbar-inner">
-    <div class="brand">
-      <span class="logo"><svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg></span>
-      <div>
-        <div class="brand-name">Print Server</div>
-        <div class="brand-sub" id="server-name">Print and scan from any device on this network</div>
+<aside class="sidebar" aria-label="Menu">
+  <div class="sidebar-head"><span class="wordmark">Print server</span></div>
+  <nav class="nav" aria-label="Sections">
+    <div>
+      <p class="nav-title" id="nav-print">Print</p>
+      <ul aria-labelledby="nav-print">
+        <li><a href="#/file" data-nav="file"><svg class="icon" aria-hidden="true"><use href="#i-file-text"/></svg>Files</a></li>
+        <li><a href="#/airline" data-nav="airline"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg>Airline label</a></li>
+        <li><a href="#/tofrom" data-nav="tofrom"><svg class="icon" aria-hidden="true"><use href="#i-package"/></svg>To / From label</a></li>
+      </ul>
+    </div>
+    <div>
+      <p class="nav-title" id="nav-devices">Devices</p>
+      <ul aria-labelledby="nav-devices">
+        <li><a href="#/scan" data-nav="scan"><svg class="icon" aria-hidden="true"><use href="#i-scan-line"/></svg>Scan</a></li>
+        <li><a href="#/printers" data-nav="printers"><svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg>Printers</a></li>
+      </ul>
+    </div>
+  </nav>
+  <a class="sidebar-foot" href="#/printers"><b id="server-name">Print server</b><span class="muted" id="printer-count">Connecting…</span></a>
+</aside>
+
+<div class="frame">
+  <header class="topbar">
+    <span class="wordmark">Print server</span>
+    <button class="btn btn-ghost btn-sm btn-icon" id="theme" type="button"></button>
+  </header>
+  <p class="offline" id="offline" role="alert" hidden></p>
+
+  <main>
+    <div class="scroll" id="scroll">
+      <div class="page-head">
+        <div>
+          <h1 id="title"></h1>
+          <p class="muted" id="subtitle"></p>
+        </div>
+        <button class="btn btn-outline" id="al-new" type="button" data-in="airline" hidden title="Clears the form for the next shipment">New</button>
+        <button class="btn btn-outline" id="tf-clear" type="button" data-in="tofrom" hidden title="Clears the whole form">Clear</button>
+      </div>
+      <div class="setup" id="setup" aria-live="polite"></div>
+
+      <div class="page-body has-side" data-in="file airline tofrom" hidden>
+        <div class="area-form">
+          <section class="section is-first" aria-labelledby="printers-title">
+            <div class="section-head"><h2 id="printers-title">Printer</h2></div>
+            <div class="printers" id="printers" role="radiogroup" aria-labelledby="printers-title"></div>
+            <p class="empty" id="no-printers" hidden></p>
+          </section>
+
+          <section class="section" data-in="file" aria-labelledby="files-title" hidden>
+            <div class="section-head"><h2 id="files-title">Files</h2></div>
+            <div class="dropzone" id="drop" tabindex="0" role="button" aria-describedby="types">
+              <svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg>
+              <span><b>Choose files</b> or drag them here</span>
+              <span class="hint" id="types"></span>
+            </div>
+            <input id="picker" type="file" multiple hidden>
+            <ul class="list files" id="files" aria-label="Files to print"></ul>
+            <div class="grid is-three" id="file-fields">
+              <label class="field"><span class="field-label">Copies</span>
+                <input class="input" id="copies" type="number" min="1" max="99" value="1" inputmode="numeric"></label>
+              <label class="field" id="pages-field"><span class="field-label">Pages</span>
+                <input class="input" id="pages" type="text" placeholder="All, or 1-3, 5" autocomplete="off"></label>
+              <div class="field is-wide" id="color-field" hidden>
+                <span class="field-label" id="color-label">Color</span>
+                <div class="tabs" role="radiogroup" aria-labelledby="color-label">
+                  <label class="is-checked"><input type="radio" name="color" value="color" checked><span>Color</span></label>
+                  <label><input type="radio" name="color" value="mono"><span>Black &amp; white</span></label>
+                </div>
+              </div>
+              <label class="field is-wide" id="sides-field" hidden><span class="field-label">Sides</span>
+                <select class="input" id="sides">
+                  <option value="one">One-sided</option>
+                  <option value="long">Two-sided, long edge</option>
+                  <option value="short">Two-sided, short edge</option>
+                </select></label>
+            </div>
+          </section>
+
+          <div id="airline" data-in="airline" hidden>
+            <section class="section" aria-labelledby="awb-title">
+              <div class="section-head"><h2 id="awb-title">Air waybill</h2>
+                <p>What is printed on the label. Only the code, the AWB number and the total are needed.</p></div>
+              <div class="grid is-three">
+                <label class="field"><span class="field-label">Airline code</span>
+                  <input class="input" id="al-code" inputmode="numeric" maxlength="3" placeholder="141" autocomplete="off"></label>
+                <label class="field"><span class="field-label">Airline name</span>
+                  <input class="input" id="al-name" list="al-names" maxlength="40" placeholder="FLY DUBAI" autocomplete="off"></label>
+                <label class="field is-wide"><span class="field-label">AWB number (8 digits)</span>
+                  <input class="input" id="al-awb" inputmode="numeric" maxlength="14" placeholder="1234 5675" autocomplete="off"></label>
+                <label class="field"><span class="field-label">Destination</span>
+                  <input class="input" id="al-dest" maxlength="12" placeholder="DXB" autocomplete="off" autocapitalize="characters"></label>
+                <label class="field"><span class="field-label">Origin</span>
+                  <input class="input" id="al-origin" maxlength="12" placeholder="BOM" autocomplete="off" autocapitalize="characters"></label>
+                <label class="field"><span class="field-label">Total no. of pkts</span>
+                  <input class="input" id="al-pieces" type="number" min="1" max="99999" inputmode="numeric" placeholder="10"></label>
+                <label class="field"><span class="field-label">Gross weight (KGS)</span>
+                  <input class="input" id="al-weight" inputmode="decimal" maxlength="13" placeholder="250" autocomplete="off"></label>
+                <label class="field is-wide"><span class="field-label">HAWB number</span>
+                  <input class="input" id="al-hawb" maxlength="24" autocomplete="off"></label>
+                <label class="field is-wide"><span class="field-label">Company name</span>
+                  <input class="input" id="al-company" list="al-companies" maxlength="40" autocomplete="off"></label>
+              </div>
+              <datalist id="al-names"></datalist>
+              <datalist id="al-companies"></datalist>
+            </section>
+            <section class="section" aria-labelledby="count-title">
+              <div class="section-head"><h2 id="count-title">Labels to print</h2></div>
+              <div class="grid is-three">
+                <label class="field is-wide"><span class="field-label">How many labels to print?</span>
+                  <input class="input" id="al-count" type="number" min="1" max="10000" inputmode="numeric" placeholder="e.g. 50"></label>
+                <label class="field" id="al-from-field" hidden><span class="field-label">Start at box no.</span>
+                  <input class="input" id="al-from" type="number" min="1" max="99999" inputmode="numeric" placeholder="1"></label>
+                <label class="field" id="al-copies-field" hidden><span class="field-label">Copies of each</span>
+                  <input class="input" id="al-copies" type="number" min="1" max="99" inputmode="numeric" placeholder="1"></label>
+              </div>
+              <div class="checks">
+                <label class="check"><input type="checkbox" id="al-serial"><span>Serialization</span>
+                  <span class="hint">The barcode of each label ends with its own box number (…00001, …00002) instead of the total.</span></label>
+                <label class="check"><input type="checkbox" id="al-box"><span>Box serial</span>
+                  <span class="hint">Also prints “BOX 3 / 10” on each label.</span></label>
+              </div>
+            </section>
+          </div>
+
+          <div id="tofrom" data-in="tofrom" hidden>
+            <section class="section" aria-labelledby="party-title">
+              <div class="section-head"><h2 id="party-title">Addresses</h2></div>
+              <div class="grid">
+                <div class="grid is-stack">
+                  <label class="field"><span class="field-label">Consignee name (to)</span>
+                    <input class="input" id="tf-to-name" maxlength="100" placeholder="Client Company Ltd." autocomplete="off"></label>
+                  <label class="field"><span class="field-label">Consignee address</span>
+                    <textarea class="input" id="tf-to-address" rows="4" maxlength="300" placeholder="Street&#10;City, Postal Code&#10;Country"></textarea></label>
+                </div>
+                <div class="grid is-stack">
+                  <label class="field"><span class="field-label">Shipper / Exporter name (from)</span>
+                    <input class="input" id="tf-from-name" maxlength="100" placeholder="Your Company LLC" autocomplete="off"></label>
+                  <label class="field"><span class="field-label">Shipper / Exporter address</span>
+                    <textarea class="input" id="tf-from-address" rows="4" maxlength="300" placeholder="Street&#10;City, Postal Code&#10;Country"></textarea></label>
+                </div>
+              </div>
+            </section>
+            <section class="section" aria-labelledby="packets-title">
+              <div class="section-head"><h2 id="packets-title">Labels to print</h2></div>
+              <div class="grid">
+                <label class="field"><span class="field-label">Invoice number</span>
+                  <input class="input" id="tf-invoice" maxlength="40" placeholder="INV-001" autocomplete="off"></label>
+                <label class="field"><span class="field-label">Packet range</span>
+                  <input class="input" id="tf-packets" maxlength="30" placeholder="1-25/180 or 152/188" autocomplete="off" aria-describedby="tf-hint">
+                  <span class="hint" id="tf-hint"></span></label>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <div class="area-label" id="label-panel" hidden>
+          <section class="section" aria-labelledby="label-title">
+            <div class="section-head"><h2 id="label-title">Label settings</h2><p>Remembered for this printer when you print.</p></div>
+            <div class="grid">
+              <label class="field"><span class="field-label">Size of one label</span><select class="input" id="lb-size"></select></label>
+              <div class="field" id="lb-custom" hidden>
+                <span class="field-label" id="lb-custom-label">Width × height (mm)</span>
+                <span class="size-pair" role="group" aria-labelledby="lb-custom-label">
+                  <input class="input" id="lb-w" type="number" min="10" max="220" step="0.1" inputmode="decimal" aria-label="Label width in millimetres">×
+                  <input class="input" id="lb-h" type="number" min="5" max="600" step="0.1" inputmode="decimal" aria-label="Label height in millimetres"></span>
+              </div>
+              <label class="field"><span class="field-label">Label stock</span>
+                <select class="input" id="lb-media">
+                  <option value="gap">Gaps between labels</option>
+                  <option value="mark">Black mark on back</option>
+                  <option value="continuous">Continuous roll</option>
+                </select></label>
+              <label class="field"><span class="field-label">Darkness</span><select class="input" id="lb-dark"></select></label>
+              <label class="field"><span class="field-label">Rotate</span>
+                <select class="input" id="lb-rotate">
+                  <option value="auto">Automatic</option>
+                  <option value="0">Not rotated</option>
+                  <option value="90">90° clockwise</option>
+                  <option value="180">180° (upside down)</option>
+                  <option value="270">90° counter-clockwise</option>
+                </select></label>
+            </div>
+            <div class="grid" id="lb-position">
+              <div class="field"><label class="field-label" for="lb-shx">Move left / right (mm)</label>
+                <span class="stepper">
+                  <button class="btn btn-outline btn-icon" type="button" data-step="lb-shx" data-by="-0.5" aria-label="Move 0.5 mm to the left"><svg class="icon" aria-hidden="true"><use href="#i-arrow-left"/></svg></button>
+                  <input class="input" id="lb-shx" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0" aria-describedby="lb-position-hint">
+                  <button class="btn btn-outline btn-icon" type="button" data-step="lb-shx" data-by="0.5" aria-label="Move 0.5 mm to the right"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button></span></div>
+              <div class="field"><label class="field-label" for="lb-shy">Move up / down (mm)</label>
+                <span class="stepper">
+                  <button class="btn btn-outline btn-icon" type="button" data-step="lb-shy" data-by="-0.5" aria-label="Move 0.5 mm up"><svg class="icon" aria-hidden="true"><use href="#i-arrow-up"/></svg></button>
+                  <input class="input" id="lb-shy" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0" aria-describedby="lb-position-hint">
+                  <button class="btn btn-outline btn-icon" type="button" data-step="lb-shy" data-by="0.5" aria-label="Move 0.5 mm down"><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"/></svg></button></span></div>
+              <p class="hint span-all" id="lb-position-hint">Is the print not in the middle of the label, or is an edge cut off? Move it the other way
+                with the arrows, then check with “Print test label”.</p>
+            </div>
+            <div class="checks is-row" id="lb-toggles" data-in="file">
+              <label class="check"><input type="checkbox" id="lb-trim"><span>Cut off blank margins</span></label>
+              <label class="check"><input type="checkbox" id="lb-dither"><span>Photo mode (shades as dots)</span></label>
+            </div>
+            <details class="advanced">
+              <summary>Advanced</summary>
+              <div class="grid is-three">
+                <label class="field is-wide"><span class="field-label">Printer language</span><select class="input" id="lb-lang"></select></label>
+                <label class="field"><span class="field-label">Resolution</span><select class="input" id="lb-dpi"></select></label>
+                <label class="field" id="lb-gap-field"><span class="field-label">Gap (mm)</span>
+                  <input class="input" id="lb-gap" type="number" min="0.5" max="25" step="0.5" inputmode="decimal"></label>
+              </div>
+            </details>
+            <div class="actions label-actions">
+              <button class="btn btn-outline" id="print-test" type="button"
+                      title="Prints a label with its edges, a TOP marker and the size, to check the printer">Print test label</button>
+              <button class="btn btn-outline" id="calibrate" type="button"
+                      title="The printer feeds a few labels to measure them. Do this after loading a new roll">Calibrate</button>
+            </div>
+          </section>
+        </div>
+
+        <div class="side">
+          <section class="area-preview" id="preview" aria-labelledby="preview-title" hidden>
+            <div class="preview-head"><h2 id="preview-title">Preview</h2>
+              <button class="btn btn-ghost btn-sm btn-icon" id="enlarge" type="button" aria-label="Show the preview larger" hidden><svg class="icon" aria-hidden="true"><use href="#i-maximize-2"/></svg></button></div>
+            <div class="label-sheet" id="label-sheet">
+              <img id="label-img" alt="Preview of the label as it will print" hidden>
+              <span class="label-sheet-text" id="label-sheet-text"></span>
+            </div>
+            <p class="label-caption" id="label-caption"></p>
+            <p class="notice is-warn" id="label-hint" role="status" hidden></p>
+          </section>
+
+          <section class="area-jobs" aria-labelledby="jobs-title">
+            <div class="section-head"><h2 id="jobs-title">Recent jobs</h2></div>
+            <ul class="list" id="jobs" hidden></ul>
+            <p class="empty" id="no-jobs">Nothing printed yet.</p>
+            <button class="btn btn-ghost btn-sm" id="all-jobs" type="button" hidden></button>
+          </section>
+        </div>
+      </div>
+
+      <div class="page-body is-single" data-in="scan" hidden>
+        <section class="section is-first" aria-labelledby="scan-title">
+          <div class="section-head"><h2 id="scan-title">Scanner</h2><p id="scan-hint"></p></div>
+          <div class="grid is-three" id="scan-controls" hidden>
+            <label class="field is-wide" id="scanner-label"><span class="field-label">Scanner</span><select class="input" id="scanner"></select></label>
+            <label class="field"><span class="field-label">Quality</span><select class="input" id="dpi"></select></label>
+            <label class="field" id="scan-color-label"><span class="field-label">Color</span><select class="input" id="scan-color"></select></label>
+          </div>
+        </section>
+        <section class="section" aria-labelledby="scanned-title">
+          <div class="section-head is-row"><h2 id="scanned-title">Scanned pages</h2>
+            <button class="btn btn-ghost btn-sm" id="clear-pages" type="button" hidden>Remove all</button></div>
+          <ul class="scan-pages" id="scan-pages"></ul>
+          <p class="empty" id="no-pages">The pages you scan appear here. Save them as one PDF, or each as a picture.</p>
+        </section>
+      </div>
+
+      <div class="page-body is-single" data-in="printers" hidden>
+        <section class="section is-first" aria-labelledby="devices-title">
+          <div class="section-head"><h2 id="devices-title">Set up on this print server</h2><p id="add-printer"></p></div>
+          <ul class="list" id="devices"></ul>
+        </section>
+        <section class="section" id="share" aria-labelledby="share-title" hidden>
+          <div class="section-head"><h2 id="share-title">Print from other devices</h2>
+            <p>Phones and tablets on this network find the printers by themselves. To add one on a computer, use its address.</p></div>
+          <div class="tabs" role="group" aria-label="Computer">
+            <button type="button" data-scheme="ipp">Mac &amp; Linux</button>
+            <button type="button" data-scheme="http">Windows</button>
+          </div>
+          <ul id="addr-list"></ul>
+        </section>
       </div>
     </div>
-    <div class="conn" id="conn" role="status"><span class="dot"></span><span class="conn-text" id="conn-text">Connecting…</span></div>
-  </div>
-</header>
 
-<main class="layout">
-  <div class="col-main">
-    <section class="card" aria-labelledby="printers-title">
-      <div class="card-head">
-        <h2 id="printers-title">Printers</h2>
-        <span class="card-meta" id="printer-count"></span>
-      </div>
-      <div class="printer-grid" id="printers" role="radiogroup" aria-labelledby="printers-title"></div>
-      <p class="empty" id="no-printers" hidden></p>
-      <div id="setup" aria-live="polite"></div>
-    </section>
-
-    <section class="card" aria-labelledby="print-title">
-      <div class="card-head">
-        <h2 id="print-title">Print</h2>
-        <span class="card-meta" id="print-target"></span>
-      </div>
-      <div class="mode" id="mode" hidden>
-        <div class="segmented" role="radiogroup" aria-label="What to print">
-          <label class="is-checked"><input type="radio" name="lmode" value="file" checked>A file</label>
-          <label><input type="radio" name="lmode" value="airline">Airline label</label>
-        </div>
-      </div>
-      <div class="dropzone" id="drop" tabindex="0" role="button" aria-describedby="types">
-        <span class="drop-icon"><svg class="icon" aria-hidden="true"><use href="#i-upload"/></svg></span>
-        <div><strong>Choose files</strong> or drag them here</div>
-        <small id="types"></small>
-      </div>
-      <input id="picker" type="file" multiple hidden>
-      <ul class="file-list" id="files"></ul>
-
-      <div class="airline" id="airline" hidden>
-        <div class="fields">
-          <label class="field field-code"><span class="field-label">Airline code</span>
-            <input id="al-code" inputmode="numeric" maxlength="3" placeholder="141" autocomplete="off"></label>
-          <label class="field field-airline"><span class="field-label">Airline name</span>
-            <input id="al-name" list="al-names" maxlength="40" placeholder="FLY DUBAI" autocomplete="off"></label>
-          <label class="field field-awb"><span class="field-label">AWB number (8 digits)</span>
-            <input id="al-awb" inputmode="numeric" maxlength="14" placeholder="1234 5675" autocomplete="off"></label>
-        </div>
-        <div class="fields">
-          <label class="field field-port"><span class="field-label">Destination</span>
-            <input id="al-dest" maxlength="12" placeholder="DXB" autocomplete="off" autocapitalize="characters"></label>
-          <label class="field field-port"><span class="field-label">Origin</span>
-            <input id="al-origin" maxlength="12" placeholder="BOM" autocomplete="off" autocapitalize="characters"></label>
-          <label class="field field-num"><span class="field-label">Total no. of pkts</span>
-            <input id="al-pieces" type="number" min="1" max="99999" inputmode="numeric" placeholder="10"></label>
-          <label class="field field-num"><span class="field-label">Gross weight (KGS)</span>
-            <input id="al-weight" inputmode="decimal" maxlength="13" placeholder="250" autocomplete="off"></label>
-        </div>
-        <div class="fields">
-          <label class="field field-hawb"><span class="field-label">HAWB number</span>
-            <input id="al-hawb" maxlength="24" autocomplete="off"></label>
-          <label class="field field-company"><span class="field-label">Company name</span>
-            <input id="al-company" list="al-companies" maxlength="40" autocomplete="off"></label>
-        </div>
-        <div class="toggles">
-          <label class="toggle"><input type="checkbox" id="al-serial"><span>Serialization</span></label>
-          <label class="toggle"><input type="checkbox" id="al-box"><span>Box serial</span></label>
-        </div>
-        <p class="help">Serialization: the barcode on each label ends with that label's own box number (…00001, …00002)
-          instead of the total number of pieces. Box serial: also prints “BOX 3 / 10” on each label. With neither,
-          all labels are the same. The airline names and companies you print are remembered.</p>
-        <div class="fields">
-          <label class="field field-count"><span class="field-label">How many labels to print?</span>
-            <input id="al-count" type="number" min="1" max="10000" inputmode="numeric" placeholder="e.g. 50"></label>
-          <label class="field field-num" id="al-from-field" hidden><span class="field-label">Start at box no.</span>
-            <input id="al-from" type="number" min="1" max="99999" inputmode="numeric" placeholder="1"></label>
-          <label class="field field-num" id="al-copies-field" hidden><span class="field-label">Copies of each</span>
-            <input id="al-copies" type="number" min="1" max="99" inputmode="numeric" placeholder="1"></label>
-        </div>
-        <datalist id="al-names"></datalist>
-        <datalist id="al-companies"></datalist>
-      </div>
-
-      <div class="fields" id="file-fields">
-        <label class="field field-copies"><span class="field-label">Copies</span>
-          <input id="copies" type="number" min="1" max="99" value="1" inputmode="numeric"></label>
-        <label class="field field-pages" id="pages-field"><span class="field-label">Pages</span>
-          <input id="pages" type="text" placeholder="All, or e.g. 1-3, 5" autocomplete="off"></label>
-        <div class="field field-color" id="color-field" hidden>
-          <span class="field-label" id="color-label">Color</span>
-          <div class="segmented" role="radiogroup" aria-labelledby="color-label">
-            <label class="is-checked"><input type="radio" name="color" value="color" checked>Color</label>
-            <label><input type="radio" name="color" value="mono">Black &amp; white</label>
-          </div>
-        </div>
-        <label class="field field-sides" id="sides-field" hidden><span class="field-label">Sides</span>
-          <select id="sides">
-            <option value="one">One-sided</option>
-            <option value="long">Two-sided, long edge</option>
-            <option value="short">Two-sided, short edge</option>
-          </select></label>
-      </div>
-
-      <div class="label-panel" id="label-panel" hidden>
-        <div class="label-preview">
-          <div class="label-sheet" id="label-sheet">
-            <img id="label-img" alt="Preview of the label as it will print" hidden>
-            <span class="label-sheet-text" id="label-sheet-text"></span>
-          </div>
-          <p class="label-caption" id="label-caption"></p>
-        </div>
-        <div class="label-options">
-          <div class="fields">
-            <label class="field field-size"><span class="field-label">Size of one label</span><select id="lb-size"></select></label>
-            <div class="field field-custom" id="lb-custom" hidden>
-              <span class="field-label" id="lb-custom-label">Width × height (mm)</span>
-              <span class="pair" role="group" aria-labelledby="lb-custom-label">
-                <input id="lb-w" type="number" min="10" max="220" step="0.1" inputmode="decimal" aria-label="Label width in millimetres">×
-                <input id="lb-h" type="number" min="5" max="600" step="0.1" inputmode="decimal" aria-label="Label height in millimetres"></span>
-            </div>
-            <label class="field field-media"><span class="field-label">Label stock</span>
-              <select id="lb-media">
-                <option value="gap">Gaps between labels</option>
-                <option value="mark">Black mark on back</option>
-                <option value="continuous">Continuous roll</option>
-              </select></label>
-            <label class="field field-dark"><span class="field-label">Darkness</span><select id="lb-dark"></select></label>
-            <label class="field field-rotate"><span class="field-label">Rotate</span>
-              <select id="lb-rotate">
-                <option value="auto">Automatic</option>
-                <option value="0">Not rotated</option>
-                <option value="90">90° clockwise</option>
-                <option value="180">180° (upside down)</option>
-                <option value="270">90° counter-clockwise</option>
-              </select></label>
-          </div>
-          <div class="toggles" id="lb-toggles">
-            <label class="toggle"><input type="checkbox" id="lb-trim"><span>Cut off blank margins</span></label>
-            <label class="toggle"><input type="checkbox" id="lb-dither"><span>Photo mode (shades as dots)</span></label>
-          </div>
-          <details class="advanced" id="lb-position">
-            <summary>Adjust position</summary>
-            <div class="fields">
-              <label class="field field-shift"><span class="field-label">Move right (mm)</span>
-                <input id="lb-shx" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0"></label>
-              <label class="field field-shift"><span class="field-label">Move down (mm)</span>
-                <input id="lb-shy" type="number" min="-10" max="10" step="0.1" inputmode="decimal" placeholder="0"></label>
-              <p class="help">Is an edge of the label cut off, or is everything a little too far to one side? Move it the other way,
-                in small steps: 0.5 mm, then check with “Print test label”. A minus sign moves it left or up.</p>
-            </div>
-          </details>
-          <details class="advanced">
-            <summary>Advanced</summary>
-            <div class="fields">
-              <label class="field"><span class="field-label">Printer language</span><select id="lb-lang"></select></label>
-              <label class="field"><span class="field-label">Resolution</span><select id="lb-dpi"></select></label>
-              <label class="field field-gap" id="lb-gap-field"><span class="field-label">Gap (mm)</span>
-                <input id="lb-gap" type="number" min="0.5" max="25" step="0.5" inputmode="decimal"></label>
-            </div>
-          </details>
-          <p class="label-hint" id="label-hint" role="status" hidden></p>
-        </div>
-      </div>
-
-      <div class="actions">
-        <button class="btn btn-primary" id="print" disabled>
-          <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span id="print-label">Print</span></button>
-        <button class="btn btn-secondary" id="al-new" type="button" hidden
-                title="Clears the form for the next shipment">New</button>
-        <button class="btn btn-secondary" id="print-test" type="button" hidden
-                title="Prints a label with its edges, a TOP marker and the size, to check the printer">Print test label</button>
-        <button class="btn btn-secondary" id="calibrate" type="button" hidden
-                title="The printer feeds a few labels to measure them. Do this after loading a new roll">Calibrate</button>
-      </div>
-      <div class="progress" id="bar-wrap" hidden><div class="progress-bar" id="bar"></div></div>
+    <div class="actionbar" data-in="file airline tofrom" hidden>
       <div class="notice" id="msg" role="status" aria-live="polite" hidden></div>
-    </section>
-
-    <section class="card" id="scan-card" aria-labelledby="scan-title" hidden>
-      <div class="card-head">
-        <h2 id="scan-title">Scan</h2>
-        <span class="card-meta" id="scan-target"></span>
+      <div class="progress" id="bar-wrap" hidden><div class="progress-bar" id="bar"></div></div>
+      <div class="actions">
+        <button class="btn btn-primary" id="print" type="button" disabled>
+          <svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg><span id="print-label">Print</span></button>
+        <button class="btn btn-outline" id="tf-pdf" type="button" data-in="tofrom" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Download PDF</button>
+        <p class="target" id="print-target"></p>
       </div>
-      <p class="card-text" id="scan-hint"></p>
-      <div id="scan-controls" hidden>
-        <div class="fields">
-          <label class="field field-scan" id="scanner-label" hidden><span class="field-label">Scanner</span>
-            <select id="scanner"></select></label>
-          <label class="field field-scan"><span class="field-label">Quality</span><select id="dpi"></select></label>
-          <label class="field field-scan" id="scan-color-label"><span class="field-label">Color</span><select id="scan-color"></select></label>
-        </div>
-        <div class="actions">
-          <button class="btn btn-primary" id="scan">
-            <svg class="icon" aria-hidden="true"><use href="#i-scan"/></svg><span id="scan-label">Scan page</span></button>
-        </div>
-        <div class="notice" id="scan-msg" role="status" aria-live="polite" hidden></div>
-        <ul class="scan-pages" id="scan-pages"></ul>
-        <div class="actions" id="page-actions" hidden>
-          <button class="btn btn-primary" id="save-pdf">Save as PDF</button>
-          <button class="btn btn-secondary" id="clear-pages">Clear</button>
-        </div>
+    </div>
+    <div class="actionbar" id="scan-bar" data-in="scan" hidden>
+      <div class="notice" id="scan-msg" role="status" aria-live="polite" hidden></div>
+      <div class="actions">
+        <button class="btn btn-primary" id="scan" type="button">
+          <svg class="icon" aria-hidden="true"><use href="#i-scan-line"/></svg><span id="scan-label">Scan page</span></button>
+        <button class="btn btn-primary" id="save-pdf" type="button" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Save as PDF</button>
       </div>
-    </section>
-  </div>
+    </div>
+  </main>
 
-  <aside class="col-side">
-    <section class="card" aria-labelledby="jobs-title">
-      <div class="card-head"><h2 id="jobs-title">Recent jobs</h2></div>
-      <ul class="job-list" id="jobs"><li class="empty-line">Nothing printed yet.</li></ul>
-    </section>
+  <nav class="tabbar" aria-label="Sections">
+    <a href="#/file" data-nav="file"><svg class="icon" aria-hidden="true"><use href="#i-file-text"/></svg>Files</a>
+    <a href="#/airline" data-nav="airline"><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg>Airline</a>
+    <a href="#/tofrom" data-nav="tofrom"><svg class="icon" aria-hidden="true"><use href="#i-package"/></svg>To / From</a>
+    <a href="#/scan" data-nav="scan"><svg class="icon" aria-hidden="true"><use href="#i-scan-line"/></svg>Scan</a>
+    <a href="#/printers" data-nav="printers"><svg class="icon" aria-hidden="true"><use href="#i-printer"/></svg>Printers</a>
+  </nav>
+</div>
 
-    <section class="card" id="share" aria-labelledby="share-title" hidden>
-      <div class="card-head"><h2 id="share-title">Use from other devices</h2></div>
-      <p class="card-text">Phones and tablets on this network find the printers by themselves.
-        To add one on a computer, use its address.</p>
-      <div class="segmented" role="group" aria-label="Computer">
-        <button type="button" data-scheme="ipp">Mac &amp; Linux</button>
-        <button type="button" data-scheme="http">Windows</button>
-      </div>
-      <ul class="addr-list" id="addr-list"></ul>
-    </section>
-  </aside>
-</main>
+<dialog id="large" aria-labelledby="large-title">
+  <div class="dialog-head"><h2 id="large-title">Preview</h2>
+    <button class="btn btn-ghost btn-sm btn-icon" id="large-close" type="button" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <img id="large-img" alt="Preview of the label as it will print">
+</dialog>
 
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const icon = name => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 const fmtSize = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB";
+const plural = (n, one, many) => n === 1 ? "1 " + one : `${n} ${many || one + "s"}`;
 const store = {  // the browser may refuse storage (private mode); everything works without it
   get(k) { try { return localStorage.getItem(k); } catch (_) { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch (_) {} },
+  read(k) { try { return JSON.parse(this.get(k)) || {}; } catch (_) { return {}; } },
 };
-const STATES = {idle: ["Ready", "is-ok"], printing: ["Printing", "is-warn"], stopped: ["Needs attention", "is-bad"], silent: ["Not answering", "is-bad"],
-  off: ["Switched off", "is-off"], stuck: ["Not printing", "is-bad"]};
-const JOB_STATES = {printing: ["In queue", "is-warn"], sent: ["Sent", "is-ok"], cancelled: ["Cancelled", "is-off"], stopped: ["Stopped", "is-bad"]};
 
-let printers = [];
-let selected = store.get("printer");
-let printersSig = "", jobsSig = "", shareSig = "";
+const SECTIONS = {
+  file: ["Files", "Print documents, pictures and ready-made labels."],
+  airline: ["Airline label", "The air cargo label, with the barcode of the air waybill."],
+  tofrom: ["To / From label", "Consignee, shipper, invoice and packet number."],
+  scan: ["Scan", "Turn paper into a PDF or a picture."],
+  printers: ["Printers", "What is connected, and how to print from other devices."],
+};
+const STATES = {idle: ["Ready", "is-done"], printing: ["Printing", "is-active"], off: ["Not connected", "is-idle"], silent: ["Not answering", "is-blocked"],
+  stuck: ["Not printing", "is-blocked"], stopped: ["Needs attention", "is-blocked"], unknown: ["Unknown", "is-idle"]};
+const JOB_STATES = {printing: ["In queue", "is-active"], waiting: ["Waiting", "is-waiting"], sent: ["Sent", "is-done"],
+  cancelled: ["Cancelled", "is-idle"], stopped: ["Stopped", "is-blocked"]};
+
+let section = "file";
+let printers = [], loaded = false, online = true, autoDetect = true;
+const choice = store.read("printers"), automatic = {};  // the printer of each section: chosen there, or picked by current()
+if (!choice.file && store.get("printer")) choice.file = store.get("printer");  // (as earlier versions of this page kept it)
 let chosen = [];
-let uploading = false;
+let sending = false;
 let maxMb = 100;
 let fileTypes = {paper: [], label: [], office: false};
-let labelFor = null, previewTimer = 0, previewSeq = 0, previewFile = null, previewUrl = "";
+let labelFor = null, previewKey = "", previewOf = "", previewTimer = 0, previewSeq = 0, previewUrl = "";
 let scheme = store.get("scheme") === "http" ? "http" : "ipp";
-let labelMode = store.get("labelmode") === "airline" ? "airline" : "file";  // what a label printer is asked to print
 let airlineMaster = {airlines: [], companies: []}, masterLoaded = false;
 
-const current = () => printers.find(p => p.name === selected) || null;
-const airlineOn = () => { const p = current(); return !!(p && p.label) && labelMode === "airline"; };
-
-function setNotice(el, text, kind) {
+const noticeTimers = {};
+function setNotice(el, text, kind, seconds) {  // seconds: it goes away by itself after that time
+  clearTimeout(noticeTimers[el.id]);
   el.textContent = text || "";
   el.className = "notice" + (kind ? " is-" + kind : "");
   el.hidden = !text;
+  if (seconds) noticeTimers[el.id] = setTimeout(() => setNotice(el, ""), seconds * 1000);
 }
+
+const drawn = {};
+function draw(id, html) {  // only if something changed, so that clicks and the focus are not lost every three seconds
+  if (drawn[id] === html) return;
+  drawn[id] = html;
+  const el = $(id), active = document.activeElement, key = el.contains(active) && active.dataset.key;
+  el.innerHTML = html;
+  const again = key && [...el.querySelectorAll("[data-key]")].find(e => e.dataset.key === key);
+  if (again) again.focus();
+}
+
+async function post(url, form) {
+  try { return await (await fetch(url, {method: "POST", body: form})).json(); }
+  catch (_) { return {error: "Could not reach the print server."}; }
+}
+
+async function download(url, form, name) {  // saves what the server answers; returns the name of the file
+  const r = await fetch(url, {method: "POST", body: form}).catch(() => { throw new Error("Could not reach the print server."); });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Could not make the PDF.");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = (/filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "") || [])[1] || name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  return a.download;
+}
+
+// ---------------------------------------------------------------- sections, each with its own address (#/file, #/airline, ...)
+function openSection() {
+  const asked = location.hash.replace(/^#\/?/, "");
+  const last = store.get("section") || (store.get("labelmode") === "airline" ? "airline" : "");
+  section = SECTIONS[asked] ? asked : SECTIONS[last] ? last : "file";
+  if (section !== asked) history.replaceState(null, "", "#/" + section);
+  if (section !== "printers") store.set("section", section);  // where the page opens the next time
+  const [title, subtitle] = SECTIONS[section];
+  $("title").textContent = title;
+  $("subtitle").textContent = subtitle;
+  document.title = title + " · Print server";
+  document.querySelectorAll("[data-nav]").forEach(a => {
+    if (a.dataset.nav === section) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  });
+  document.querySelectorAll("[data-in]").forEach(el => { el.hidden = !el.dataset.in.split(" ").includes(section); });
+  setNotice($("msg"), "");
+  $("scroll").scrollTop = 0;
+  if (section === "airline") loadMaster();
+  showPrinters();
+}
+window.addEventListener("hashchange", openSection);
+
+// ---------------------------------------------------------------- the theme
+function showThemeButton() {
+  const other = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  $("theme").innerHTML = icon(other === "light" ? "sun" : "moon");
+  $("theme").setAttribute("aria-label", `Switch to ${other} theme`);
+  $("theme").onclick = () => {
+    document.documentElement.dataset.theme = other;
+    store.set("theme", other);
+    showThemeButton();
+  };
+}
+new MutationObserver(showThemeButton).observe(document.documentElement, {attributeFilter: ["data-theme"]});  // the device's own theme changed
+showThemeButton();
 
 // ---------------------------------------------------------------- printers
-function printerCard(p) {
-  const [label, cls] = STATES[p.state] || STATES.stopped;
-  const l = p.label;
-  const kind = l
-    ? `<span class="tag is-label">Label printer</span><span class="tag">${l.dpi} dpi${l.language_name ? " · " + esc(l.language_name) : ""}</span>`
-    : `<span class="tag"><span class="swatch${p.color ? "" : " mono"}"></span>${p.color ? "Color" : "Black &amp; white"}</span>` +
-      (p.duplex ? '<span class="tag">Two-sided</span>' : "");
-  return `<label class="printer ${cls}" data-name="${esc(p.name)}">
-    <input type="radio" name="printer" value="${esc(p.name)}">
-    <span class="printer-icon">${icon(l ? "label" : "printer")}</span>
-    <span class="printer-body">
-      <span class="printer-name" title="${esc(p.info)}">${esc(p.info)}</span>
-      <span class="printer-tags">
-        ${kind}
-        ${p.default ? '<span class="tag">Default</span>' : ""}
-      </span>
-      <span class="printer-status"><span class="dot"></span>${label}</span>
-      ${p.detail ? `<span class="printer-detail">${esc(p.detail)}</span>` : ""}
-    </span>
-    <span class="check">${icon("check")}</span>
-  </label>`;
+const offered = () => section === "airline" ? printers.filter(p => p.label) : printers;  // only a label printer can print the airline label
+
+function current() {  // the printer of this section: the one chosen here, else the one that fits best
+  const list = offered(), named = name => list.find(p => p.name === name);
+  if (named(choice[section])) return named(choice[section]);
+  if (!named(automatic[section]) && list.length) {  // kept from then on: it must not change while someone fills in the form
+    const rank = p => (p.connected === false ? 0 : 4) + (p.default ? 2 : 0) + (p.label ? 0 : 1);
+    automatic[section] = [...list].sort((a, b) => rank(b) - rank(a))[0].name;
+  }
+  return named(automatic[section]) || null;
 }
 
-function renderPrinters(list) {
-  printers = list;
-  if (!current()) {
-    const fallback = printers.find(p => p.default) || printers[0];
-    selected = fallback ? fallback.name : null;
-  }
-  $("printer-count").textContent = printers.length > 1 ? printers.length + " printers" : "";
-  $("no-printers").hidden = printers.length > 0;
-  const sig = JSON.stringify(printers);
-  if (sig !== printersSig) {  // rebuild only on a change, so clicks and focus are not lost
-    printersSig = sig;
-    $("printers").innerHTML = printers.map(printerCard).join("");
-  }
-  showSelection();
+function about(p) {  // what kind of printer it is
+  return (p.label ? ["Label printer", p.label.language_name, p.label.dpi + " dpi"] : [p.color ? "Color" : "Black & white", p.duplex ? "two-sided" : ""])
+    .filter(Boolean).join(" · ");
 }
+
+function printerFace(p) {
+  const [state, kind] = STATES[p.state] || STATES.stopped;
+  return `${icon(p.label ? "tag" : "printer")}<span class="printer-name">${esc(p.info)}</span><span class="badge ${kind}">${state}</span>` +
+    `<span class="printer-meta">${esc(about(p))}</span>` +
+    (p.detail ? `<span class="printer-detail${kind === "is-blocked" ? " is-problem" : ""}">${esc(p.detail)}</span>` : "");
+}
+
+function showPrinters() {
+  const list = offered(), p = current();
+  draw("printers", list.map(q => `<label class="printer" data-name="${esc(q.name)}">` +
+    `<input type="radio" name="printer" value="${esc(q.name)}" data-key="${esc(q.name)}"><span class="printer-box">${printerFace(q)}</span></label>`).join(""));
+  document.querySelectorAll("#printers .printer").forEach(el => {
+    const on = !!p && el.dataset.name === p.name;
+    el.classList.toggle("is-selected", on);
+    el.querySelector("input").checked = on;
+  });
+  draw("devices", printers.map(q => `<li class="device" data-name="${esc(q.name)}">${printerFace(q)}</li>`).join(""));
+  $("devices").hidden = !printers.length;
+  const how = autoDetect ? "Plug it into the Raspberry Pi with a USB cable and switch it on: it is then set up by itself."
+    : "Plug it into the Raspberry Pi with a USB cable, switch it on and run the installer again.";
+  const quiet = !loaded || !online || $("setup").querySelector("[data-state=working], [data-state=failed]");  // (the notice says more)
+  $("no-printers").hidden = !!quiet || list.length > 0;
+  $("add-printer").textContent = printers.length ? "One more printer? " + how : quiet ? "" : "No printer is set up yet. " + how;
+  draw("no-printers", printers.length ? `<b>No label printer is set up yet.</b> The airline label needs one, such as a TSC or a Zebra. ${how}`
+    : `<b>No printer is set up yet.</b> ${how}`);
+  const count = answer => printers.filter(q => q.connected === answer).length, on = count(true), off = count(false);  // (the others: nobody knows)
+  $("printer-count").textContent = !online ? "Can't be reached" : !loaded ? "Connecting…" : !printers.length ? "No printer yet" :
+    plural(printers.length, "printer") + (on === printers.length ? (on > 1 ? ", all connected" : ", connected") : on + off === printers.length ? `, ${on} connected` : off ? `, ${off} not connected` : "");
+  showOptions();
+}
+
+$("printers").addEventListener("change", e => {
+  if (e.target.name !== "printer") return;
+  choice[section] = e.target.value;
+  store.set("printers", JSON.stringify(choice));
+  showPrinters();
+});
 
 // New printers: being set up, just set up, or why that did not work
 let setupSig = "";
@@ -5133,64 +5999,39 @@ const SETUP_TEXTS = {
   silent: n => [`${n.name} does not answer, so it cannot print. Switch it off, wait 10 seconds and switch it on again. If that does not help, try another USB cable or port.`, "bad"],
 };
 
-function renderSetup(list, autoDetect) {
-  $("no-printers").textContent = "No printer is set up yet. Plug the printer into the Raspberry Pi and switch it on" +
-    (autoDetect ? "; it is then set up by itself." : ", then run the installer again.");
-  if (list.some(n => n.state === "working" || n.state === "failed")) $("no-printers").hidden = true;  // the notice says more
+function renderSetup(list) {
   const sig = JSON.stringify(list);
   if (sig === setupSig) return;  // so that screen readers do not read it out again
   setupSig = sig;
   $("setup").replaceChildren(...list.filter(n => SETUP_TEXTS[n.state]).map(n => {
     const el = document.createElement("div");
     setNotice(el, ...SETUP_TEXTS[n.state](n));
+    el.dataset.state = n.state;
     return el;
   }));
 }
 
-function showSelection() {
-  document.querySelectorAll("#printers .printer").forEach(el => {
-    const on = el.dataset.name === selected;
-    el.classList.toggle("is-selected", on);
-    el.querySelector("input").checked = on;
-  });
-  const p = current();
-  const lbl = !!(p && p.label);
-  $("print-target").innerHTML = p ? `to <strong>${esc(p.info)}</strong>` : "";
-  // only the options the selected printer's driver offers; label printers have their own
-  const air = lbl && labelMode === "airline";
-  $("mode").hidden = !printers.some(q => q.label);  // also while another printer is chosen, or nobody finds the airline label
-  $("drop").hidden = $("files").hidden = air;
-  $("airline").hidden = !air;
-  $("file-fields").hidden = air;  // the airline label asks how many to print
-  $("al-new").hidden = !air;
-  $("lb-toggles").hidden = air;  // cutting margins and photo mode are for files
+function showOptions() {  // only what the printer of this section can do
+  const p = current(), lbl = !!(p && p.label);
   $("color-field").hidden = lbl || !(p && p.color);
   $("sides-field").hidden = lbl || !(p && p.duplex);
   if (lbl || !(p && p.color)) setColor("color");
   if (lbl || !(p && p.duplex)) $("sides").value = "one";
   $("label-panel").hidden = !lbl;
-  $("print-test").hidden = !lbl;
   $("calibrate").hidden = !(lbl && p.label.calibrate);
-  if (lbl) showLabel(p); else labelFor = null;
-  showMode();
-  updateTypes();
-  renderFiles();
-  if (air) loadMaster();
-}
-
-function updateTypes() {
-  const p = current(), lbl = !!(p && p.label);
   $("types").textContent = (lbl ? "PDF, images, printer command files (ZPL, TSPL, EPL)" : "PDF, images, text") +
     (fileTypes.office ? ", Word, Excel, PowerPoint" : "") + " · up to " + maxMb + " MB";
   $("picker").accept = (lbl ? fileTypes.label : fileTypes.paper).map(t => "." + t).join(",");
+  const away = !!p && p.connected === false;
+  $("print-target").textContent = !p ? "" : away ? `${p.info} is not connected. What you print now waits until it is back.` : "to " + p.info;
+  $("print-target").classList.toggle("is-away", away);
+  if (lbl && labelFor !== p.name) {
+    labelFor = p.name;
+    loadLabelControls(p.label);
+  }
+  showLabel();
+  showButtons();
 }
-
-$("printers").addEventListener("change", e => {
-  if (e.target.name !== "printer") return;
-  selected = e.target.value;
-  store.set("printer", selected);
-  showSelection();
-});
 
 function setColor(value) {
   document.querySelectorAll("input[name=color]").forEach(input => {
@@ -5202,19 +6043,55 @@ document.querySelectorAll("input[name=color]").forEach(input => input.addEventLi
 const colorChoice = () => (document.querySelector("input[name=color]:checked") || {value: "color"}).value;
 
 // ---------------------------------------------------------------- printing
-function renderFiles() {
-  $("files").innerHTML = chosen.map((f, i) =>
-    `<li class="file">${icon("file")}<span class="file-name">${esc(f.name)}</span>` +
-    `<span class="file-size">${fmtSize(f.size)}</span>` +
-    `<button class="icon-btn" data-i="${i}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></li>`).join("");
-  const air = airlineOn();
-  $("print").disabled = uploading || !current() || (air ? !airlineReady() : !chosen.length);
-  $("print-test").disabled = $("calibrate").disabled = $("al-new").disabled = uploading;
-  $("print-label").textContent = uploading ? "Sending…" : air ? airlineButton() : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
-  if (labelFor && !air && (chosen[0] || null) !== previewFile) schedulePreview();  // the preview follows the first file
+function showButtons() {
+  const p = current();
+  $("print").disabled = sending || !p || (section === "file" && !chosen.length);
+  for (const id of ["print-test", "calibrate", "al-new", "tf-pdf", "tf-clear"]) $(id).disabled = sending;
+  $("print-label").textContent = sending ? "Sending…" : section === "airline" ? airlineButton() : section === "tofrom" ? tofromButton() :
+    chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
+}
+const sentTo = p => `to ${p.info}.` + (p.connected === false ? " It is not connected now: this prints by itself as soon as it is back." : "");
+
+$("print").onclick = () => ({file: printFiles, airline: printAirline, tofrom: printTofrom})[section]();
+
+function missing(id, text) {  // says what is still needed, right where it goes
+  $(id).setAttribute("aria-invalid", "true");
+  setNotice($("msg"), text, "bad");
+  $(id).focus();
 }
 
-function addFiles(list) { chosen.push(...list); setNotice($("msg"), ""); renderFiles(); }
+function given(input) {  // the field that was missing is being filled in
+  if (!input.getAttribute("aria-invalid")) return;
+  input.removeAttribute("aria-invalid");
+  setNotice($("msg"), "");
+}
+
+async function sendLabels(url, form, done) {
+  sending = true;
+  setNotice($("msg"), "");
+  showButtons();
+  const data = await post(url, form);
+  sending = false;
+  if (data.ok) done(data); else setNotice($("msg"), data.error || "That did not work.", "bad");
+  showButtons();
+  refresh();
+}
+
+// ---------------------------------------------------------------- files
+function renderFiles() {
+  draw("files", chosen.map((f, i) => `<li class="file">${icon("file-text")}<span class="file-name">${esc(f.name)}</span>` +
+    `<span class="small muted">${fmtSize(f.size)}</span>` +
+    `<button class="btn btn-ghost btn-sm btn-icon" type="button" data-i="${i}" data-key="${i}" aria-label="Remove ${esc(f.name)}">${icon("x")}</button></li>`).join(""));
+  showButtons();
+  showPreview();
+}
+
+function addFiles(list) {
+  if (!list.length) return;
+  chosen.push(...list);
+  setNotice($("msg"), "");
+  renderFiles();
+}
 
 $("drop").onclick = () => $("picker").click();
 $("drop").onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("picker").click(); } };
@@ -5223,13 +6100,17 @@ $("files").onclick = e => {
   const btn = e.target.closest("button[data-i]");
   if (btn) { chosen.splice(+btn.dataset.i, 1); renderFiles(); }
 };
-["dragenter", "dragover"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.add("is-over"); }));
-["dragleave", "drop"].forEach(ev => $("drop").addEventListener(ev, e => { e.preventDefault(); $("drop").classList.remove("is-over"); }));
-$("drop").addEventListener("drop", e => addFiles([...e.dataTransfer.files]));
+// Anywhere on the page: a file dropped beside the box must not replace the page
+document.addEventListener("dragover", e => { e.preventDefault(); $("drop").classList.add("is-over"); });
+document.addEventListener("dragleave", e => { if (!e.relatedTarget) $("drop").classList.remove("is-over"); });
+document.addEventListener("drop", e => {
+  e.preventDefault();
+  $("drop").classList.remove("is-over");
+  if (section === "file") addFiles([...e.dataTransfer.files]);
+});
 
-$("print").onclick = () => {
+function printFiles() {
   const p = current();
-  if (airlineOn()) { printAirline(); return; }
   if (!p || !chosen.length) return;
   const form = new FormData();
   chosen.forEach(f => form.append("files", f));
@@ -5247,7 +6128,7 @@ $("print").onclick = () => {
   xhr.open("POST", "/api/print");
   xhr.upload.onprogress = e => { if (e.lengthComputable) $("bar").style.width = (e.loaded / e.total * 100) + "%"; };
   xhr.onloadend = () => {
-    uploading = false;
+    sending = false;
     $("bar-wrap").hidden = true;
     let data = {};
     try { data = JSON.parse(xhr.responseText); } catch (_) {}
@@ -5260,28 +6141,28 @@ $("print").onclick = () => {
       const lines = [];
       const labels = data.results.filter(r => r.ok).reduce((n, r) => n + (r.labels || 1), 0);
       const copies = +($("copies").value || 1);
-      if (sent && p.label) lines.push(`Sent ${labels === 1 ? "1 label" : labels + " labels"}${copies > 1 ? ` × ${copies} copies` : ""} to ${p.info}.`);
-      else if (sent) lines.push(`Sent ${sent === 1 ? "1 file" : sent + " files"} to ${p.info}.`);
+      if (sent) lines.push(`Sent ${p.label ? plural(labels, "label") + (copies > 1 ? ` × ${copies} copies` : "") : plural(sent, "file")} ${sentTo(p)}`);
       failed.forEach(r => lines.push(`${r.name}: ${r.error}`));
-      setNotice($("msg"), lines.join("\n"), failed.length ? "bad" : "ok");
+      setNotice($("msg"), lines.join("\n"), failed.length ? "bad" : "ok", failed.length ? 0 : 10);
       const bad = new Set(failed.map(r => r.name));  // keep only failed files, to retry them
       chosen = chosen.filter(f => bad.has(f.name));
     }
     renderFiles();
     refresh();
   };
-  uploading = true;
+  sending = true;
   $("bar").style.width = "0";
   $("bar-wrap").hidden = false;
   setNotice($("msg"), "");
   renderFiles();
   xhr.send(form);
-};
+}
 
 // ---------------------------------------------------------------- label printers
-const LABEL_SIZES = [["100x150", "100 × 150 mm"], ["101.6x152.4", "4 × 6 inch"], ["100x100", "100 × 100 mm"],
-  ["100x75", "100 × 75 mm"], ["101.6x76.2", "4 × 3 inch"], ["100x50", "100 × 50 mm"], ["75x50", "75 × 50 mm"], ["60x40", "60 × 40 mm"], ["50x30", "50 × 30 mm"],
-  ["50x25", "50 × 25 mm"], ["40x30", "40 × 30 mm"], ["custom", "Other size…"]];
+const LABEL_SIZES = [["100x75", "100 × 75 mm (4 × 3 in)"], ["100x150", "100 × 150 mm (4 × 6 in)"], ["100x100", "100 × 100 mm (4 × 4 in)"],
+  ["100x50", "100 × 50 mm (4 × 2 in)"], ["75x50", "75 × 50 mm (3 × 2 in)"], ["60x40", "60 × 40 mm"], ["50x30", "50 × 30 mm"],
+  ["50x25", "50 × 25 mm (2 × 1 in)"], ["40x30", "40 × 30 mm"], ["101.6x76.2", "101.6 × 76.2 mm (exactly 4 × 3 in)"],
+  ["101.6x152.4", "101.6 × 152.4 mm (exactly 4 × 6 in)"], ["custom", "Other size…"]];
 const DARKNESS = [["", "Printer's setting"], ["3", "Lightest"], ["6", "Light"], ["8", "Normal"], ["10", "Dark"],
   ["13", "Darker"], ["15", "Darkest"]];
 fillSelect($("lb-size"), LABEL_SIZES);
@@ -5300,7 +6181,6 @@ function loadLabelControls(l) {  // show what is remembered for this printer
   $("lb-rotate").value = String(s.rotate);
   $("lb-shx").value = +s.shift_x_mm || "";
   $("lb-shy").value = +s.shift_y_mm || "";
-  $("lb-position").open = !!(+s.shift_x_mm || +s.shift_y_mm);  // a moved label is not something to hide
   $("lb-trim").checked = !!s.trim;
   $("lb-dither").checked = !!s.dither;
   fillSelect($("lb-lang"), [["", l.detected_name ? "Detected: " + l.detected_name : "Not detected"],
@@ -5319,56 +6199,102 @@ function labelFields() {
           language: $("lb-lang").value, dpi: $("lb-dpi").value,
           shift_x_mm: $("lb-shx").value || "0", shift_y_mm: $("lb-shy").value || "0"};
 }
-const addLabelFields = form => Object.entries(labelFields()).forEach(([k, v]) => form.append(k, v));
+const addFields = (form, fields) => Object.entries(fields).forEach(([k, v]) => form.append(k, v));
+const addLabelFields = form => addFields(form, labelFields());
 const mmText = n => String(Math.round(n * 100) / 100);
 
-function showLabel(p) {
-  if (labelFor !== p.name) {
-    labelFor = p.name;
-    loadLabelControls(p.label);
-    previewFile = undefined;  // a new printer: draw the preview again
-    schedulePreview();
-  }
-  syncLabel(p);
-}
-
-function syncLabel(p) {  // what depends on the current choices: the custom size, the gap, the preview's shape, warnings
-  const f = labelFields(), l = p.label;
-  $("lb-custom").hidden = $("lb-size").value !== "custom";
-  $("lb-gap-field").hidden = f.media !== "gap";
-  const w = +f.width_mm, h = +f.height_mm;
-  if (w > 0 && h > 0) $("label-sheet").style.setProperty("--ar", (w / h).toFixed(4));
-  const dpi = +f.dpi || l.detected_dpi || 203;
-  if (!$("label-img").src || $("label-img").hidden) $("label-caption").textContent = w > 0 && h > 0 ? `${mmText(w)} × ${mmText(h)} mm · ${dpi} dpi` : "";
-  const language = f.language || l.detected;
+function showLabel() {  // what depends on the settings of the label: the fields that go with them, the preview, warnings
+  const p = current(), l = p && p.label;
   let hint = "";
-  if (!l.ready) hint = "Printing PDFs and images on a label printer needs the python3-pil and ghostscript packages. Run the installer again.";
-  else if (!["tspl", "zpl", "epl"].includes(language)) hint = "This printer's command language is not known, so only files that already hold printer commands (.zpl, .tspl, .epl, .prn) can be sent. If it understands TSPL, ZPL or EPL, choose it under Advanced.";
-  else if (l.head_mm && w > l.head_mm + 0.5) hint = `This printer prints up to ${mmText(l.head_mm)} mm wide, so the edge of a ${mmText(w)} mm label would be cut off.`;
-  else if (airlineOn() && h > w * 1.05) hint = "The airline label is made for a wide label such as 100 × 75 mm. On a tall label it prints small.";
+  if (l) {
+    const f = labelFields(), w = +f.width_mm, h = +f.height_mm, language = f.language || l.detected;
+    $("lb-custom").hidden = $("lb-size").value !== "custom";
+    $("lb-gap-field").hidden = f.media !== "gap";
+    if (!l.ready) hint = "Printing PDFs and images on a label printer needs the python3-pil and ghostscript packages. Run the installer again.";
+    else if (!["tspl", "zpl", "epl"].includes(language)) hint = "This printer's command language is not known, so only files that already hold printer commands (.zpl, .tspl, .epl, .prn) can be sent. If it understands TSPL, ZPL or EPL, choose it under Advanced.";
+    else if (l.head_mm && w > l.head_mm + 0.5) hint = `This printer prints up to ${mmText(l.head_mm)} mm wide, so the edge of a ${mmText(w)} mm label would be cut off.`;
+    else if (section === "airline" && h > w * 1.05) hint = "The airline label is made for a wide label such as 100 × 75 mm. On a tall label it prints small.";
+  }
   $("label-hint").textContent = hint;
   $("label-hint").hidden = !hint;
-  $("label-hint").classList.toggle("is-warn", !!hint);
+  showPreview();
 }
 
 function onLabelChange(e) {
-  const p = current();
-  if (!(p && p.label)) return;
   if (e.target.id === "lb-size" && e.target.value !== "custom") {  // keep the custom fields in step, so "Other size…" starts from here
     const [w, h] = e.target.value.split("x");
     $("lb-w").value = w;
     $("lb-h").value = h;
   }
-  syncLabel(p);
-  previewFile = undefined;
-  schedulePreview();
+  showLabel();
 }
 $("label-panel").addEventListener("change", onLabelChange);
 $("label-panel").addEventListener("input", e => { if (e.target.type === "number") onLabelChange(e); });
+$("label-panel").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-step]");
+  if (!btn) return;
+  const input = $(btn.dataset.step), moved = Math.round(((+input.value || 0) + +btn.dataset.by) * 10) / 10;
+  input.value = Math.max(-10, Math.min(10, moved)) || "";
+  showLabel();
+});
 
-function schedulePreview() {
+async function labelAction(url, busy, done) {
+  const p = current();
+  if (!(p && p.label)) return;
+  const form = new FormData();
+  form.append("printer", p.name);
+  addLabelFields(form);
+  setNotice($("msg"), busy);
+  const data = await post(url, form);
+  setNotice($("msg"), data.ok ? done.replace("{printer}", p.info) : data.error || "That did not work.", data.ok ? "ok" : "bad");
+  refresh();
+}
+$("print-test").onclick = () => labelAction("/api/label/test", "Sending a test label…",
+  "Test label sent to {printer}. \"TOP\" should be at the top, and the border should show on all four sides of one label. " +
+  "Not in the middle? Move it with the arrows. Upside down? Set Rotate to 180°. Over two labels? Set the size of one label.");
+$("calibrate").onclick = () => labelAction("/api/label/calibrate", "Starting calibration…",
+  "Calibrating {printer}: it feeds a few labels to measure them. Wait until it stops, then print.");
+
+// ---------------------------------------------------------------- the preview
+const A4 = [297, 210];
+const fileNumbers = new WeakMap();
+let filesSeen = 0;
+function fileNumber(f) {  // to tell two files with the same name apart
+  if (!fileNumbers.has(f)) fileNumbers.set(f, ++filesSeen);
+  return fileNumbers.get(f);
+}
+
+function sheetSize() {  // of what the preview shows, in mm
+  const p = current();
+  if (!(p && p.label)) return A4;
+  const f = labelFields();
+  return [+f.width_mm, +f.height_mm];
+}
+
+function sheetText() {
+  const p = current(), [w, h] = sheetSize();
+  return !(p && p.label) ? "A4 page" : w > 0 && h > 0 ? `${mmText(w)} × ${mmText(h)} mm` : "";
+}
+
+function showPreview() {  // draws it again if anything that it shows has changed
+  const p = current(), lbl = p && p.label, on = section === "tofrom" || !!lbl;  // (paper printers print files as they are)
+  $("preview").hidden = !on;
+  if (!on || !loaded || section === "scan" || section === "printers") return;
+  const what = section === "airline" ? {...airlineFields(), count: "", copies: ""} : section === "tofrom" ? tofromFields() :
+    [chosen[0] ? fileNumber(chosen[0]) : 0, $("pages").value];
+  const key = JSON.stringify([section, lbl ? [p.name, labelFields()] : "", what]);
+  if (key === previewKey) return;
+  previewKey = key;
+  const [w, h] = sheetSize();
+  if (w > 0 && h > 0) $("label-sheet").style.setProperty("--ar", (w / h).toFixed(4));
   clearTimeout(previewTimer);
-  previewTimer = setTimeout(refreshPreview, 350);
+  if (previewOf === section) {
+    previewTimer = setTimeout(refreshPreview, 350);  // not for every letter that is typed
+  } else {  // another section: what it showed there is gone at once
+    previewOf = section;
+    showSheet("", "", sheetText());
+    refreshPreview();
+  }
 }
 
 function showSheet(url, text, caption) {
@@ -5376,37 +6302,31 @@ function showSheet(url, text, caption) {
   if (previewUrl && previewUrl !== url) URL.revokeObjectURL(previewUrl);
   previewUrl = url;
   if (url) img.src = url; else img.removeAttribute("src");
-  img.hidden = !url;
+  img.hidden = $("enlarge").hidden = !url;
   $("label-sheet-text").textContent = text || "";
   $("label-sheet").classList.remove("is-busy");
-  if (caption !== undefined) $("label-caption").textContent = caption;
+  $("label-caption").textContent = caption;
 }
 
 async function refreshPreview() {
-  const p = current();
-  if (!(p && p.label)) return;
-  const air = airlineOn();
-  const file = air ? null : chosen[0] || null;
-  previewFile = file;
-  const seq = ++previewSeq;
-  const form = new FormData();
-  form.append("printer", p.name);
-  addLabelFields(form);
-  let url;
-  if (air) {
-    if (!airlineReady()) {
-      showSheet("", "Fill in the airline code, the AWB number and the total number of pieces to see the label here");
-      syncLabel(p);
-      return;
-    }
-    addAirlineFields(form);
+  const p = current(), lbl = !!(p && p.label), file = chosen[0] || null, seq = ++previewSeq, form = new FormData();
+  const ask = section === "airline" ? airlineMissing() && "Fill in the airline code, the AWB number and the total number of pieces to see the label here" :
+    section === "tofrom" ? tofromMissing() && "Fill in the form to see the label here" : !file && "Choose a file to see here how it will print";
+  if (ask) { showSheet("", ask, sheetText()); return; }
+  if (p) form.append("printer", p.name);
+  if (lbl) addLabelFields(form);
+  let url = "/api/label/preview";
+  if (section === "airline") {
+    addFields(form, airlineFields());
     url = "/api/label/airline/preview";
+  } else if (section === "tofrom") {
+    addFields(form, tofromFields());
+    url = "/api/tofrom/preview";
   } else {
-    if (!file) { showSheet("", "Choose a file to see here how it will print"); syncLabel(p); return; }
     form.append("file", file);
     form.append("pages", $("pages").value);
-    url = "/api/label/preview";
   }
+  const count = section === "tofrom" ? packetCount() : 0;
   $("label-sheet").classList.add("is-busy");
   let r, blob = null, data = {};
   try {
@@ -5418,9 +6338,8 @@ async function refreshPreview() {
   }
   if (seq !== previewSeq) return;  // something newer was asked for meanwhile
   if (blob) {
-    const pages = +(r.headers.get("X-Label-Pages") || 1);
-    const f = labelFields(), w = +f.width_mm, h = +f.height_mm;
-    showSheet(URL.createObjectURL(blob), "", `${mmText(w)} × ${mmText(h)} mm · black is printed` + (pages > 1 ? ` · label 1 of ${pages}` : ""));
+    const pages = count || +(r.headers.get("X-Label-Pages") || 1);
+    showSheet(URL.createObjectURL(blob), "", sheetText() + (lbl ? " · black is printed" : "") + (pages > 1 ? ` · label 1 of ${pages}` : ""));
   } else if (data.native) {
     showSheet("", "This file already holds printer commands, so it is sent as it is. There is no preview.", "");
   } else {
@@ -5428,9 +6347,16 @@ async function refreshPreview() {
   }
 }
 
-$("pages").addEventListener("input", () => {  // the pages decide which label the preview shows, and how many there are
-  if (labelFor && !airlineOn()) { previewFile = undefined; schedulePreview(); }
-});
+$("pages").addEventListener("input", showPreview);  // the pages decide which label the preview shows, and how many there are
+
+$("enlarge").onclick = $("label-img").onclick = () => {
+  if (!previewUrl) return;
+  if (!$("large").showModal) { window.open(previewUrl); return; }  // (an old browser)
+  $("large-img").src = previewUrl;
+  $("large").showModal();
+};
+$("large-close").onclick = () => $("large").close();
+$("large").onclick = e => { if (e.target === $("large")) $("large").close(); };  // beside it
 
 // ---------------------------------------------------------------- air cargo labels
 const AIRLINE_IDS = {code: "al-code", name: "al-name", awb: "al-awb", dest: "al-dest", origin: "al-origin", pieces: "al-pieces",
@@ -5446,12 +6372,13 @@ function airlineFields() {
   return f;
 }
 const airlineNumbered = () => $("al-serial").checked || $("al-box").checked;  // each label is for one box
-const addAirlineFields = form => Object.entries(airlineFields()).forEach(([k, v]) => form.append(k, v));
 
-function airlineReady() {  // enough to draw a label; the server checks the rest
+function airlineMissing() {  // what is still needed to draw a label: [field, text]; the server checks the rest
   const f = airlineFields(), digits = f.awb.replace(/\D/g, "");
-  const awbOk = (digits.length === 8 && /^\d{3}$/.test(f.code)) || digits.length === 11;
-  return awbOk && Number.isInteger(+f.pieces) && +f.pieces >= 1;
+  if (digits.length !== 11 && !/^\d{3}$/.test(f.code)) return ["al-code", "Enter the airline code: the 3 digits in front of the AWB number."];
+  if (digits.length !== 11 && digits.length !== 8) return ["al-awb", "Enter the AWB number: the 8 digits after the airline code."];
+  if (!(Number.isInteger(+f.pieces) && +f.pieces >= 1)) return ["al-pieces", "Enter the total number of packets of this AWB."];
+  return null;
 }
 
 function airlineCount() {  // how many labels to print; 0: not said yet
@@ -5461,19 +6388,13 @@ function airlineCount() {  // how many labels to print; 0: not said yet
 
 function airlineWhich() {  // what will be printed, in words
   const f = airlineFields(), count = airlineCount(), first = +(f.from || 1), copies = +(f.copies || 1);
-  if (!airlineNumbered()) return count === 1 ? "1 label" : `${count} labels`;
+  if (!airlineNumbered()) return plural(count, "label");
   return (count === 1 ? `label ${first}` : `labels ${first}–${first + count - 1}`) + (copies > 1 ? ` × ${copies}` : "");
 }
 const airlineButton = () => airlineCount() ? "Print " + airlineWhich() : "Print labels";
 
 function showNumbered() {  // which box to start at, and copies of each, only make sense when the labels have numbers
   $("al-from-field").hidden = $("al-copies-field").hidden = !airlineNumbered();
-}
-
-function askHowMany() {
-  $("al-count").setAttribute("aria-invalid", "true");
-  setNotice($("msg"), "How many labels do you want to print?", "bad");
-  $("al-count").focus();
 }
 
 function saveAirline() {
@@ -5483,8 +6404,7 @@ function saveAirline() {
 }
 
 function restoreAirline() {
-  let saved = {};
-  try { saved = JSON.parse(store.get("airline") || "{}") || {}; } catch (_) {}
+  const saved = store.read("airline");
   AIRLINE_SAVED.forEach(k => { if (typeof saved[k] === "string") $(AIRLINE_IDS[k]).value = saved[k]; });
   $("al-serial").checked = saved.serialize === "1";
   $("al-box").checked = saved.boxserial === "1";
@@ -5510,14 +6430,7 @@ function fillAirlineName() {  // the code of a known airline fills in its name, 
 
 function onAirlineInput(e) {
   const id = e.target.id;
-  if (id === "al-count" || id === "al-copies") {  // these do not change what the label looks like
-    if (airlineCount() && $("al-count").getAttribute("aria-invalid")) {
-      $("al-count").removeAttribute("aria-invalid");
-      setNotice($("msg"), "");
-    }
-    renderFiles();
-    return;
-  }
+  given(e.target);
   if (id === "al-serial" || id === "al-box") {
     showNumbered();
   } else if (id === "al-code") {
@@ -5535,9 +6448,8 @@ function onAirlineInput(e) {
     }
   }
   saveAirline();
-  renderFiles();
-  previewFile = undefined;
-  schedulePreview();
+  showButtons();
+  showPreview();
 }
 $("airline").addEventListener("input", onAirlineInput);
 $("airline").addEventListener("change", e => {
@@ -5547,110 +6459,130 @@ $("airline").addEventListener("change", e => {
   }
   onAirlineInput(e);
 });
-restoreAirline();
 
 $("al-new").onclick = () => {
-  Object.values(AIRLINE_IDS).forEach(id => { $(id).value = ""; });
+  Object.values(AIRLINE_IDS).forEach(id => { $(id).value = ""; $(id).removeAttribute("aria-invalid"); });
   $("al-name").dataset.auto = "";
   $("al-serial").checked = $("al-box").checked = false;
-  $("al-count").removeAttribute("aria-invalid");
   showNumbered();
   saveAirline();
   setNotice($("msg"), "");
-  renderFiles();
-  previewFile = undefined;
-  schedulePreview();
+  showButtons();
+  showPreview();
   $("al-code").focus();
 };
 
-async function printAirline() {
-  const p = current();
-  if (!(p && p.label) || !airlineReady() || uploading) return;
-  if (!airlineCount()) { askHowMany(); return; }
-  const form = new FormData(), which = airlineWhich();
+function printAirline() {
+  const p = current(), needed = airlineMissing(), form = new FormData(), which = airlineWhich();
+  if (needed) return missing(...needed);
+  if (!airlineCount()) return missing("al-count", "How many labels do you want to print?");
   form.append("printer", p.name);
   addLabelFields(form);
-  addAirlineFields(form);
-  uploading = true;
-  setNotice($("msg"), "");
-  renderFiles();
-  let data;
-  try { data = await (await fetch("/api/label/airline", {method: "POST", body: form})).json(); }
-  catch (_) { data = {error: "Could not reach the print server."}; }
-  uploading = false;
-  if (data.ok) {
-    setNotice($("msg"), `Sent ${which} to ${p.info}.`, "ok");
+  addFields(form, airlineFields());
+  sendLabels("/api/label/airline", form, () => {
+    setNotice($("msg"), `Sent ${which} ${sentTo(p)}`, "ok", 10);
     $("al-count").value = "";  // asked again for the next ones, so that a second click does not print them twice
     loadMaster(true);
-  } else {
-    setNotice($("msg"), data.error || "That did not work.", "bad");
-  }
-  renderFiles();
-  refresh();
-}
-
-function showMode() {
-  document.querySelectorAll("input[name=lmode]").forEach(input => {
-    input.checked = (input.value === "airline") === airlineOn();
-    input.parentElement.classList.toggle("is-checked", input.checked);
   });
 }
-document.querySelectorAll("input[name=lmode]").forEach(input => input.addEventListener("change", () => {
-  labelMode = input.value === "airline" ? "airline" : "file";
-  store.set("labelmode", labelMode);
-  const p = current(), labelPrinter = printers.find(q => q.label);
-  if (labelMode === "airline" && labelPrinter && !(p && p.label)) {  // only a label printer can print it
-    selected = labelPrinter.name;
-    store.set("printer", selected);
-  }
-  setNotice($("msg"), "");
-  previewFile = undefined;
-  showSelection();
-  schedulePreview();
-}));
 
-async function labelAction(url, busy, done) {
-  const p = current();
-  if (!(p && p.label)) return;
-  const form = new FormData();
-  form.append("printer", p.name);
-  addLabelFields(form);
-  setNotice($("msg"), busy);
-  let data;
-  try { data = await (await fetch(url, {method: "POST", body: form})).json(); }
-  catch (_) { data = {error: "Could not reach the print server."}; }
-  setNotice($("msg"), data.ok ? done.replace("{printer}", p.info) : data.error || "That did not work.", data.ok ? "ok" : "bad");
-  refresh();
+// ---------------------------------------------------------------- To / From labels
+const TOFROM_IDS = {to_name: "tf-to-name", to_address: "tf-to-address", from_name: "tf-from-name", from_address: "tf-from-address",
+  invoice: "tf-invoice", packets: "tf-packets"};
+const TOFROM_NEEDED = {to_name: "Enter the name of the consignee.", to_address: "Enter the address of the consignee.",
+  from_name: "Enter the name of the shipper.", from_address: "Enter the address of the shipper.", invoice: "Enter the invoice number."};
+
+function tofromFields() {
+  const f = {};
+  for (const [key, id] of Object.entries(TOFROM_IDS)) f[key] = $(id).value.trim();
+  return f;
 }
-$("print-test").onclick = () => labelAction("/api/label/test", "Sending a test label…",
-  "Test label sent to {printer}. \"TOP\" should be at the top, and the border should show on all four sides of one label. " +
-  "Upside down? Set Rotate to 180°. Over two labels, or cut off? Set the label size to the size of one label.");
-$("calibrate").onclick = () => labelAction("/api/label/calibrate", "Starting calibration…",
-  "Calibrating {printer}: it feeds a few labels to measure them. Wait until it stops, then print.");
+
+function packetCount() {  // how many labels the packet range stands for: 1-25/180 -> 25, 152/188 -> 1; 0: it is not one
+  const m = /^(\d+)(?:-(\d+))?\/(\d+)$/.exec($("tf-packets").value.replace(/\s+/g, "").replace(/[–—]/g, "-"));
+  if (!m) return 0;
+  const first = +m[1], last = +(m[2] || m[1]), total = +m[3];
+  return first >= 1 && last >= first && total >= last ? last - first + 1 : 0;
+}
+
+function tofromMissing() {
+  const f = tofromFields(), key = Object.keys(TOFROM_NEEDED).find(k => !f[k]);
+  if (key) return [TOFROM_IDS[key], TOFROM_NEEDED[key]];
+  return packetCount() ? null : ["tf-packets", "Enter the packets as 1-25/180 (packets 1 to 25 of 180) or 152/188 (just packet 152)."];
+}
+const tofromButton = () => packetCount() ? "Print " + plural(packetCount(), "label") : "Print labels";
+
+function showPacketHint() {
+  $("tf-hint").textContent = packetCount() ? plural(packetCount(), "label") + ", one for each packet" : "First-last/total, or one number/total";
+}
+
+$("tofrom").addEventListener("input", e => {
+  given(e.target);
+  store.set("tofrom", JSON.stringify(tofromFields()));
+  showPacketHint();
+  showButtons();
+  showPreview();
+});
+
+$("tf-clear").onclick = () => {
+  if (!Object.values(tofromFields()).some(Boolean) || !confirm("Clear the whole form?")) return;
+  Object.values(TOFROM_IDS).forEach(id => { $(id).value = ""; $(id).removeAttribute("aria-invalid"); });
+  store.set("tofrom", "{}");
+  setNotice($("msg"), "");
+  showPacketHint();
+  showButtons();
+  showPreview();
+  $("tf-to-name").focus();
+};
+
+function printTofrom() {
+  const p = current(), needed = tofromMissing(), form = new FormData();
+  if (needed) return missing(...needed);
+  form.append("printer", p.name);
+  if (p.label) addLabelFields(form);
+  addFields(form, tofromFields());
+  sendLabels("/api/tofrom", form, data => setNotice($("msg"), `Sent ${plural(data.labels, "label")} ${sentTo(p)}`, "ok", 10));
+}
+
+$("tf-pdf").onclick = async () => {
+  const needed = tofromMissing(), form = new FormData();
+  if (needed) return missing(...needed);
+  addFields(form, tofromFields());
+  setNotice($("msg"), "Making the PDF…");
+  try {
+    setNotice($("msg"), `Saved ${await download("/api/tofrom/pdf", form, "labels.pdf")}: ${plural(packetCount(), "A4 page")}, one for each packet.`, "ok", 10);
+  } catch (e) {
+    setNotice($("msg"), e.message, "bad");
+  }
+};
 
 // ---------------------------------------------------------------- jobs
-function renderJobs(jobs) {
-  const sig = JSON.stringify(jobs);
-  if (sig === jobsSig) return;
-  jobsSig = sig;
-  $("jobs").innerHTML = jobs.length ? jobs.map(j => {
-    const queued = j.status === "printing";
-    const [label, cls] = JOB_STATES[j.status] || JOB_STATES.sent;
+const JOBS_SHOWN = 5;
+let jobs = [], allJobs = false;
+function renderJobs() {
+  draw("jobs", jobs.slice(0, allJobs ? jobs.length : JOBS_SHOWN).map(j => {
+    const queued = j.status === "printing", p = printers.find(q => q.name === j.printer);
+    const held = queued && p && ["off", "silent", "stuck", "stopped"].includes(p.state);
+    const [label, kind] = JOB_STATES[held ? "waiting" : j.status] || JOB_STATES.sent;
     const meta = [j.printer_info, j.time, j.copies > 1 ? j.copies + " copies" : ""].filter(Boolean).join(" · ");
-    return `<li class="job"><span class="job-icon">${icon("file")}</span>` +
-      `<span class="job-main"><span class="job-name" title="${esc(j.name)}">${esc(j.name)}</span>` +
-      `<span class="job-meta">${esc(meta)}</span>` +
-      (j.note ? `<span class="job-note">${esc(j.note)}</span>` : "") + `</span>` +
-      `<span class="job-side"><span class="pill ${cls}">${label}</span>` +
-      (queued ? `<button class="link-btn" data-cancel="${j.id}">Cancel</button>` : "") + `</span></li>`;
-  }).join("") : '<li class="empty-line">Nothing printed yet.</li>';
+    return `<li class="job"><span class="job-name" title="${esc(j.name)}">${esc(j.name)}</span><span class="badge ${kind}">${label}</span>` +
+      `<span class="job-meta" title="${esc(meta)}">${esc(meta)}</span>` +
+      (queued ? `<button class="btn btn-outline" type="button" data-cancel="${j.id}" data-key="${j.id}" aria-label="Cancel ${esc(j.name)}">Cancel</button>` : "") +
+      (j.note ? `<span class="job-note">${esc(j.note)}</span>` : "") + "</li>";
+  }).join(""));
+  $("jobs").hidden = !jobs.length;
+  $("no-jobs").hidden = jobs.length > 0;
+  $("all-jobs").hidden = jobs.length <= JOBS_SHOWN;
+  $("all-jobs").textContent = allJobs ? "Show fewer" : `Show all ${jobs.length}`;
 }
+$("all-jobs").onclick = () => { allJobs = !allJobs; renderJobs(); };
 
 $("jobs").onclick = async e => {
   const btn = e.target.closest("button[data-cancel]");
   if (!btn) return;
   btn.disabled = true;
   await fetch("/api/cancel/" + btn.dataset.cancel, {method: "POST"}).catch(() => {});
+  drawn.jobs = null;  // if it could not be cancelled, the button works again
   refresh();
 };
 
@@ -5661,14 +6593,10 @@ function renderShare() {
     b.classList.toggle("is-checked", b.dataset.scheme === scheme);
     b.setAttribute("aria-pressed", b.dataset.scheme === scheme);
   });
-  const sig = scheme + JSON.stringify(printers.map(p => [p.name, p.info]));
-  if (sig === shareSig) return;
-  shareSig = sig;
-  $("addr-list").innerHTML = printers.map((p, i) =>
-    `<li><div class="addr-name">${esc(p.info)}</div><div class="addr-row">` +
+  draw("addr-list", printers.map((p, i) => `<li class="addr"><span class="addr-name">${esc(p.info)}</span>` +
     // <wbr>: where a long address may wrap (after the host, after "/printers/")
     `<code id="addr-${i}">${scheme}://${esc(location.hostname)}:631<wbr>/printers/<wbr>${esc(p.name)}</code>` +
-    `<button class="btn btn-secondary btn-sm" data-copy="addr-${i}">${icon("copy")}<span>Copy</span></button></div></li>`).join("");
+    `<button class="btn btn-outline" type="button" data-copy="addr-${i}" data-key="${i}">${icon("copy")}<span>Copy</span></button></li>`).join(""));
 }
 
 document.querySelectorAll("[data-scheme]").forEach(b => b.onclick = () => {
@@ -5706,7 +6634,6 @@ function fillSelect(sel, items, preferred) {  // items: [[value, label]]; keeps 
 function updateScanOptions() {
   const s = scanners.find(x => x.device === $("scanner").value) || scanners[0];
   if (!s) return;
-  $("scan-target").innerHTML = `with <strong>${esc(s.name)}</strong>`;
   const dpis = s.dpis.length ? s.dpis : [150, 300, 600];
   fillSelect($("dpi"), dpis.map(d => [d, d + " dpi" + (d <= 150 ? " (fast)" : d >= 600 ? " (slow)" : "")]),
              dpis.includes(300) ? 300 : dpis[Math.floor(dpis.length / 2)]);
@@ -5716,15 +6643,18 @@ function updateScanOptions() {
 $("scanner").onchange = updateScanOptions;
 
 function renderScan(scan) {
-  $("scan-card").hidden = !scan.enabled;
-  if (!scan.enabled) return;
+  document.querySelectorAll("[data-nav=scan]").forEach(a => { a.hidden = !scan.enabled; });
+  if (!scan.enabled) {
+    if (section === "scan") location.replace("#/file");
+    return;
+  }
   scanners = scan.scanners;
   $("scan-controls").hidden = !scanners.length;
   $("scan-hint").textContent = !scanners.length
     ? (scan.searching ? "Looking for scanners…" : "No scanner found. Check that the printer is plugged in and switched on.")
     : scan.busy && !scanning ? "The scanner is busy: someone else is scanning."
-    : "Put the page face down on the glass, then press Scan page.";
-  if (!scanners.length) $("scan-target").textContent = "";
+    : `Put the page face down on the glass${scanners.length < 2 ? ` of ${scanners[0].name}` : ""}, then press Scan page.`;
+  showScanButtons();
   const sig = JSON.stringify(scanners);
   if (sig === scannerSig) return;  // rebuild the menus only when the scanners change
   scannerSig = sig;
@@ -5733,14 +6663,21 @@ function renderScan(scan) {
   updateScanOptions();
 }
 
+function showScanButtons() {
+  const some = scanPages.length > 0;
+  $("scan").disabled = scanning || !scanners.length;
+  $("scan").className = "btn " + (some ? "btn-outline" : "btn-primary");  // one main button: scan first, then save
+  $("scan-label").textContent = scanning ? "Scanning…" : some ? "Scan another page" : "Scan page";
+  $("save-pdf").hidden = $("clear-pages").hidden = !some;
+}
+
 function renderPages() {
-  $("scan-pages").innerHTML = scanPages.map((p, i) =>
+  draw("scan-pages", scanPages.map((p, i) =>
     `<li class="scan-page"><img src="/api/scan/${p.id}.jpg?thumb=1" alt="Page ${i + 1}" data-id="${p.id}">` +
-    `<div class="scan-page-bar"><span>Page ${i + 1}</span><a href="/api/scan/${p.id}.jpg?download=1" download>JPG</a>` +
-    `<button class="icon-btn" data-remove="${i}" aria-label="Remove page ${i + 1}">${icon("x")}</button></div></li>`).join("");
-  $("page-actions").hidden = !scanPages.length;
-  $("scan-label").textContent = scanning ? "Scanning…" : scanPages.length ? "Scan another page" : "Scan page";
-  $("scan").disabled = scanning;
+    `<div class="scan-page-bar"><span>Page ${i + 1}</span><a class="btn btn-ghost btn-sm" href="/api/scan/${p.id}.jpg?download=1" download aria-label="Save page ${i + 1} as a picture">JPG</a>` +
+    `<button class="btn btn-ghost btn-sm btn-icon" type="button" data-remove="${i}" aria-label="Remove page ${i + 1}">${icon("x")}</button></div></li>`).join(""));
+  $("no-pages").hidden = scanPages.length > 0;
+  showScanButtons();
 }
 
 $("scan-pages").onclick = e => {
@@ -5762,14 +6699,12 @@ $("scan").onclick = async () => {
   form.append("device", $("scanner").value);
   form.append("dpi", $("dpi").value);
   if (!$("scan-color-label").hidden) form.append("mode", $("scan-color").value);
-  let data;
-  try { data = await (await fetch("/api/scan", {method: "POST", body: form})).json(); }
-  catch (_) { data = {error: "Could not reach the print server."}; }
+  const data = await post("/api/scan", form);
   scanning = false;
   if (data.id) {
     scanPages.push({id: data.id});
     savePages();
-    setNotice($("scan-msg"), `Page ${scanPages.length} scanned.`, "ok");
+    setNotice($("scan-msg"), `Page ${scanPages.length} scanned.`, "ok", 10);
   } else {
     setNotice($("scan-msg"), data.error || "Scan failed.", "bad");
   }
@@ -5782,15 +6717,7 @@ $("save-pdf").onclick = async () => {
   const form = new FormData();
   form.append("ids", scanPages.map(p => p.id).join(","));
   try {
-    const r = await fetch("/api/scan/pdf", {method: "POST", body: form});
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || "Could not make the PDF.");
-    const name = (/filename="([^"]+)"/.exec(r.headers.get("Content-Disposition") || "") || [])[1] || "scan.pdf";
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(await r.blob());
-    a.download = name;
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
-    setNotice($("scan-msg"), `Saved ${name} (${scanPages.length === 1 ? "1 page" : scanPages.length + " pages"}).`, "ok");
+    setNotice($("scan-msg"), `Saved ${await download("/api/scan/pdf", form, "scan.pdf")} (${plural(scanPages.length, "page")}).`, "ok", 10);
   } catch (e) {
     setNotice($("scan-msg"), e.message, "bad");
   }
@@ -5800,33 +6727,45 @@ $("save-pdf").onclick = async () => {
 $("clear-pages").onclick = () => { scanPages = []; savePages(); setNotice($("scan-msg"), ""); renderPages(); };
 
 // ---------------------------------------------------------------- status, every few seconds
-function setConnected(ok) {
-  $("conn").className = "conn " + (ok ? "is-ok" : "is-bad");
-  $("conn-text").textContent = ok ? "Online" : "Can't reach the print server";
-}
-
+let asked = 0, answered = 0;
 async function refresh() {
-  let s;
-  try { s = await (await fetch("/api/status", {cache: "no-store"})).json(); }
-  catch (_) { setConnected(false); return; }
-  setConnected(true);
-  if (s.host) {
-    $("server-name").textContent = s.host;
-    document.title = "Print Server · " + s.host;
+  const number = ++asked, abort = new AbortController(), timer = setTimeout(() => abort.abort(), 10000);
+  let s = null;
+  try { s = await (await fetch("/api/status", {cache: "no-store", signal: abort.signal})).json(); } catch (_) {}
+  clearTimeout(timer);
+  if (number < answered) return;  // a later answer is on the page already
+  answered = number;
+  if (s && !online) previewKey = "";  // a preview may have failed meanwhile
+  online = !!s;
+  $("offline").hidden = online;
+  $("offline").textContent = online ? "" : "Can't reach the print server. Is the Raspberry Pi switched on, and is this device in the same network?";
+  if (s) {
+    loaded = true;
+    printers = s.printers;
+    autoDetect = s.auto_detect;
+    maxMb = s.max_mb;
+    fileTypes = {paper: s.types, label: s.label_types || s.types, office: s.office};
+    jobs = s.jobs;
+    if (s.host) $("server-name").textContent = s.host;
+    renderSetup(s.setup || []);
+    if (s.scan) renderScan(s.scan);
+  } else {
+    printers = printers.map(p => ({...p, state: "unknown", detail: "", connected: null}));  // what was true before may not be true any more
   }
-  maxMb = s.max_mb;
-  fileTypes = {paper: s.types, label: s.label_types || s.types, office: s.office};
-  renderPrinters(s.printers);
-  renderSetup(s.setup || [], s.auto_detect);
-  renderJobs(s.jobs);
+  showPrinters();
+  renderJobs();
   renderShare();
-  if (s.scan) renderScan(s.scan);
 }
 
+restoreAirline();
+const savedTofrom = store.read("tofrom");
+for (const [key, id] of Object.entries(TOFROM_IDS)) if (typeof savedTofrom[key] === "string") $(id).value = savedTofrom[key];
+showPacketHint();
+openSection();
 renderFiles();
 renderPages();
 refresh();
-setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+setInterval(() => { if (!document.hidden && answered === asked) refresh(); }, 3000);  // (not while it is slow to answer)
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 </script>
 </body>
