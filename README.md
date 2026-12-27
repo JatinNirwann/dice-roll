@@ -143,9 +143,9 @@ nothing to calibrate on a continuous roll).
 - *Switched off in the middle of a job:* the job ends there. The printer forgets the labels that it had received but not
   printed yet, and nobody can tell from outside how many those were. So *Recent jobs* shows the job as **Stopped** and
   the number of the last label that was sent. Look at the last label that came out, for example number 12, and print
-  the rest: with *Print labels from* `13` for an airline label, or with *Pages* `13-40` for a PDF of 40 labels.
-- *Switched off when everything was sent already:* the page cannot notice that (it says "Sent"). If labels are missing,
-  print them in the same way.
+  the rest: starting at box no. `13` for numbered airline labels, or with *Pages* `13-40` for a PDF of 40 labels.
+- *Switched off when everything was sent already:* the page cannot notice that (it says "Sent"). Airline labels that are
+  all the same are sent at once, so this is the usual case for them. Count the labels that came out and print the rest.
 - *Out of labels or ribbon, cover open, paused:* the page says "Not printing" after 20 seconds, and the job goes on by itself
   when that is solved.
 
@@ -179,7 +179,7 @@ pictures, which it cannot read: use the web page from the phone's browser instea
 At the top of the **Print** box, choose **Airline label** instead of *A file* (the choice is there as soon as a
 label printer is set up, and it picks the label printer for you). The page draws the label itself (airline
 name, a Code 128 barcode, the air waybill number, destination, origin, number of pieces, weight, HAWB number
-and your company name) and prints it on the label printer, one label for each box. The preview next to the
+and your company name) and prints it on the label printer, as many times as you say. The preview next to the
 form is the label as it prints. It is made for a wide label such as 100 × 75 mm (other sizes work: the label is
 scaled to fit, but on a tall one it prints small, and the page says so).
 
@@ -189,12 +189,12 @@ scaled to fit, but on a tall one it prints small, and the page says so).
 | **Airline name** | Printed at the top, e.g. `FLY DUBAI` (up to 40 characters). Optional. |
 | **AWB number** | The 8 digits that follow the airline code, e.g. `1234 5675`. The whole 11 digits (`141-1234 5675`) can be pasted into it: the first 3 go to *Airline code*. The check digit is not verified. |
 | **Destination**, **Origin** | Airport codes, e.g. `DXB`, `BOM` (up to 12 characters, printed in capitals). Optional. |
-| **Total no. of pkts** | The number of boxes in the shipment, 1 to 99999. |
+| **Total no. of pkts** | The number of boxes in the shipment, 1 to 99999. It is printed on the label; it does not decide how many labels are printed. |
 | **Gross weight (KGS)** | e.g. `250` or `125.5`. Optional. |
 | **HAWB number**, **Company name** | Optional text for the bottom of the label. The company names you print are remembered. |
-| **Print labels from / to** | Which of the boxes to print, e.g. 25 to 30 for a reprint (all of them, if empty). |
 | **Serialization**, **Box serial** | Off: every label of the shipment is the same, and the barcode ends with the total number of pieces. *Serialization* on: the barcode of each label ends with that label's box number. *Box serial* on: each label also shows "BOX 3 / 10". Switch both on for numbered boxes. |
-| **Copies** | Copies of each label. |
+| **How many labels to print?** | Asked every time: it is empty again after printing. The button says what will be printed, e.g. "Print 50 labels". |
+| **Start at box no.**, **Copies of each** | Only with *Serialization* or *Box serial*, where each label has its own number: the number of the first label (1, if empty) and how often to print each one. 50 labels starting at box no. 51 are the labels 51 to 100. |
 
 The barcode holds 16 digits: airline code, the 8 digits of the AWB number, and a 5-digit number (the total
 number of pieces, or the box number with *Serialization*), for example `141 12345675 00010`.

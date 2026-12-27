@@ -42,7 +42,7 @@ if [[ $- == *s* && $- != *i* ]] && piped=$(mktemp "${TMPDIR:-/tmp}/usb-wifi-prin
 fi
 
 APP=usb-wifi-print
-VERSION=2026-12-23.3
+VERSION=2026-12-27.1
 SCRIPT_URL=https://raw.githubusercontent.com/JatinNirwann/dice-roll/main/install.sh
 INSTALL_DIR=/opt/$APP
 INSTALLER_COPY=$INSTALL_DIR/install.sh  # this script, kept for auto detect
@@ -3802,9 +3802,9 @@ def remember_master(code, name, company):
         write_json(AIRLINE_FILE, master)
 
 
-def airline_values(form, limit=True):
+def airline_values(form, printing=True):
     """The fields of the air cargo label from a form, checked and tidied. A LabelError says what to fix.
-    `limit` False skips the check of how many labels there are (the preview shows just one)."""
+    `printing` False leaves out how many labels to print (the preview shows just one)."""
     def field(key):
         return re.sub(r"[\x00-\x1f\x7f]", "", str(form.get(key) or "")).strip()
 
@@ -3818,7 +3818,7 @@ def airline_values(form, limit=True):
         raw = field(key)
         if not raw:
             return default
-        if not re.fullmatch(r"[0-9]{1,6}", raw):
+        if not re.fullmatch(r"[0-9]{1,9}", raw):
             raise LabelError("%s must be a whole number." % what)
         return int(raw)
 
@@ -3843,20 +3843,29 @@ def airline_values(form, limit=True):
     hawb = short("hawb", "The HAWB number", 24)
     if hawb and not re.fullmatch(r"[A-Za-z0-9 ./_-]+", hawb):
         raise LabelError("The HAWB number can have letters, digits and - / . _ only.")
-    first, last = whole("from", 1, "Print labels from"), whole("to", pieces, "Print labels to")
-    if not 1 <= first <= last <= pieces:
-        raise LabelError("Print labels from and to must be between 1 and %d (the total number of pieces), "
-                         "and the first cannot be after the last." % pieces)
     serialize, box = parse_flag(form.get("serialize")), parse_flag(form.get("boxserial"))
-    most = AIRLINE_MAX_LABELS if serialize or box else AIRLINE_MAX_TOTAL  # different labels are drawn one by one
-    if limit and last - first + 1 > most:
-        raise LabelError("That is %d labels. At most %d can be printed at a time: print the rest afterwards."
-                         % (last - first + 1, most))
+    numbered = serialize or box  # each label is for one box; otherwise all labels are the same
+    first = whole("from", 1, "Start at box no.") if numbered else 1
+    if not 1 <= first <= pieces:
+        raise LabelError("Start at box no. must be between 1 and %d (the total number of pieces)." % pieces)
+    count = 0
+    if printing:  # how many is always asked: the number of pieces is only what the label says
+        if not field("count"):
+            raise LabelError("How many labels do you want to print? (If this page does not ask for that, reload it.)")
+        count = whole("count", 0, "How many labels to print")
+        if count < 1:
+            raise LabelError("How many labels to print must be 1 or more.")
+        if numbered and count > pieces - first + 1:
+            raise LabelError("There are only %d boxes (the total number of pieces), so at most %d can be printed from box no. %d on."
+                             % (pieces, pieces - first + 1, first))
+        if numbered and count > AIRLINE_MAX_LABELS:  # drawn one by one
+            raise LabelError("At most %d numbered labels can be printed at a time. Print these first, then start at box no. %d."
+                             % (AIRLINE_MAX_LABELS, first + AIRLINE_MAX_LABELS))
     return {"code": code, "awb": digits, "name": short("name", "The airline name", AIRLINE_NAME_MAX),
             "dest": short("dest", "The destination", 12).upper(), "origin": short("origin", "The origin", 12).upper(),
             "pieces": pieces, "weight": weight, "hawb": hawb,
             "company": short("company", "The company name", AIRLINE_COMPANY_MAX),
-            "first": first, "last": last, "count": last - first + 1, "serialize": serialize, "box": box}
+            "first": first, "count": count, "serialize": serialize, "box": box, "numbered": numbered}
 
 
 def airline_barcode(v, number):
@@ -4135,7 +4144,7 @@ def api_airline_master():
 def api_airline_preview():
     try:
         name, info, s, language, dpi, w, h = label_target(request.form)
-        v = airline_values(request.form, limit=False)
+        v = airline_values(request.form, printing=False)
         if Image is None:
             raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
         art = AirlineArt(v, *canvas_size(s, w, h), dpi)
@@ -4146,7 +4155,6 @@ def api_airline_preview():
     except LabelError as exc:
         return jsonify(error=str(exc)), 400
     resp = send_file(buf, mimetype="image/png")
-    resp.headers["X-Label-Pages"] = str(v["count"])
     resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -4156,7 +4164,7 @@ def api_airline_print():
     try:
         name, info, s, language, dpi, w, h = label_target(request.form)
         try:
-            copies = max(1, min(99, int(request.form.get("copies", "1"))))
+            copies = max(1, min(99, int(request.form.get("copies") or "1")))
         except ValueError:
             raise LabelError("Copies must be a number.") from None
         v = airline_values(request.form)
@@ -4165,15 +4173,16 @@ def api_airline_print():
         if Image is None:
             raise LabelError("Label printing needs the python3-pil package. Run install.sh again.")
         art = AirlineArt(v, *canvas_size(s, w, h), dpi)
-        if v["serialize"] or v["box"]:  # every label is different: drawn one at a time as they are written
-            pages = (placed(lambda cw, ch, k=k: art.render(k), s, w, h, dpi) for k in range(v["first"], v["last"] + 1))
-            each, numbers = copies, [(v["first"], v["last"])]
+        if v["numbered"]:  # every label is different: drawn one at a time as they are written
+            last = v["first"] + v["count"] - 1
+            pages = (placed(lambda cw, ch, k=k: art.render(k), s, w, h, dpi) for k in range(v["first"], last + 1))
+            each, numbers = copies, [(v["first"], last)]
         else:  # every label is the same: one picture, which the printer prints as often as needed
             pages = [placed(lambda cw, ch: art.render(v["first"]), s, w, h, dpi)]
             each, numbers = copies * v["count"], None
         chunks = label_chunks(language, pages, w, h, s, each)
         job_id = send_label_chunks(name, chunks, "Airline label %s-%s" % (v["code"], v["awb"]), numbers=numbers,
-                                   range_field="Print labels from")
+                                   range_field="Start at box no.")
     except LabelError as exc:
         return jsonify(error=str(exc)), 400
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -4656,6 +4665,7 @@ __APP_PY__
                                 transition: border-color .15s, box-shadow .15s; }
   .field input::placeholder { color: var(--muted); }
   .field input:focus, .field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+  .field input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
   .segmented { display: inline-grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 3px; padding: 3px; height: 40px;
                background: var(--surface-2); border: 1px solid var(--line-2); border-radius: 10px; }
   .segmented label, .segmented button { position: relative; display: grid; place-items: center; padding: 0 12px; border: 0;
@@ -4732,6 +4742,7 @@ __APP_PY__
   .field-num { width: 140px; }
   .field-hawb { width: 210px; }
   .field-company { flex: 1 1 240px; }
+  .field-count { width: 200px; }
 
   /* feedback */
   .progress { height: 6px; margin-top: 14px; overflow: hidden; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); }
@@ -4791,7 +4802,7 @@ __APP_PY__
     .field-size, .field-custom, .field-media, .field-dark, .field-rotate { width: 100%; }
     .field-dark, .field-rotate { width: calc(50% - 7px); }
     .field-code, .field-port, .field-num, .field-shift { width: calc(50% - 7px); }
-    .field-awb, .field-hawb { width: 100%; }
+    .field-awb, .field-hawb, .field-count { width: 100%; }
     .mode .segmented { width: 100%; }
     .segmented { display: grid; }
     .actions .btn-primary { flex: 1; }
@@ -4879,12 +4890,6 @@ __APP_PY__
           <label class="field field-company"><span class="field-label">Company name</span>
             <input id="al-company" list="al-companies" maxlength="40" autocomplete="off"></label>
         </div>
-        <div class="fields">
-          <label class="field field-num"><span class="field-label">Print labels from</span>
-            <input id="al-from" type="number" min="1" max="99999" inputmode="numeric" placeholder="1"></label>
-          <label class="field field-num"><span class="field-label">to</span>
-            <input id="al-to" type="number" min="1" max="99999" inputmode="numeric" placeholder="all"></label>
-        </div>
         <div class="toggles">
           <label class="toggle"><input type="checkbox" id="al-serial"><span>Serialization</span></label>
           <label class="toggle"><input type="checkbox" id="al-box"><span>Box serial</span></label>
@@ -4892,11 +4897,19 @@ __APP_PY__
         <p class="help">Serialization: the barcode on each label ends with that label's own box number (…00001, …00002)
           instead of the total number of pieces. Box serial: also prints “BOX 3 / 10” on each label. With neither,
           all labels are the same. The airline names and companies you print are remembered.</p>
+        <div class="fields">
+          <label class="field field-count"><span class="field-label">How many labels to print?</span>
+            <input id="al-count" type="number" min="1" max="10000" inputmode="numeric" placeholder="e.g. 50"></label>
+          <label class="field field-num" id="al-from-field" hidden><span class="field-label">Start at box no.</span>
+            <input id="al-from" type="number" min="1" max="99999" inputmode="numeric" placeholder="1"></label>
+          <label class="field field-num" id="al-copies-field" hidden><span class="field-label">Copies of each</span>
+            <input id="al-copies" type="number" min="1" max="99" inputmode="numeric" placeholder="1"></label>
+        </div>
         <datalist id="al-names"></datalist>
         <datalist id="al-companies"></datalist>
       </div>
 
-      <div class="fields">
+      <div class="fields" id="file-fields">
         <label class="field field-copies"><span class="field-label">Copies</span>
           <input id="copies" type="number" min="1" max="99" value="1" inputmode="numeric"></label>
         <label class="field field-pages" id="pages-field"><span class="field-label">Pages</span>
@@ -5002,7 +5015,7 @@ __APP_PY__
           <label class="field field-scan" id="scanner-label" hidden><span class="field-label">Scanner</span>
             <select id="scanner"></select></label>
           <label class="field field-scan"><span class="field-label">Quality</span><select id="dpi"></select></label>
-          <label class="field field-scan" id="mode-label"><span class="field-label">Color</span><select id="mode"></select></label>
+          <label class="field field-scan" id="scan-color-label"><span class="field-label">Color</span><select id="scan-color"></select></label>
         </div>
         <div class="actions">
           <button class="btn btn-primary" id="scan">
@@ -5148,9 +5161,9 @@ function showSelection() {
   $("mode").hidden = !printers.some(q => q.label);  // also while another printer is chosen, or nobody finds the airline label
   $("drop").hidden = $("files").hidden = air;
   $("airline").hidden = !air;
+  $("file-fields").hidden = air;  // the airline label asks how many to print
   $("al-new").hidden = !air;
   $("lb-toggles").hidden = air;  // cutting margins and photo mode are for files
-  $("pages-field").hidden = air;
   $("color-field").hidden = lbl || !(p && p.color);
   $("sides-field").hidden = lbl || !(p && p.duplex);
   if (lbl || !(p && p.color)) setColor("color");
@@ -5197,7 +5210,7 @@ function renderFiles() {
   const air = airlineOn();
   $("print").disabled = uploading || !current() || (air ? !airlineReady() : !chosen.length);
   $("print-test").disabled = $("calibrate").disabled = $("al-new").disabled = uploading;
-  $("print-label").textContent = uploading ? "Sending…" : air ? "Print labels" : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
+  $("print-label").textContent = uploading ? "Sending…" : air ? airlineButton() : chosen.length > 1 ? `Print ${chosen.length} files` : "Print";
   if (labelFor && !air && (chosen[0] || null) !== previewFile) schedulePreview();  // the preview follows the first file
 }
 
@@ -5421,22 +5434,46 @@ $("pages").addEventListener("input", () => {  // the pages decide which label th
 
 // ---------------------------------------------------------------- air cargo labels
 const AIRLINE_IDS = {code: "al-code", name: "al-name", awb: "al-awb", dest: "al-dest", origin: "al-origin", pieces: "al-pieces",
-  weight: "al-weight", hawb: "al-hawb", company: "al-company", from: "al-from", to: "al-to"};
-const AIRLINE_SAVED = ["code", "name", "awb", "dest", "origin", "pieces", "weight", "hawb", "company"];  // not from and to: they belong to one shipment
+  weight: "al-weight", hawb: "al-hawb", company: "al-company", count: "al-count", from: "al-from", copies: "al-copies"};
+const AIRLINE_SAVED = ["code", "name", "awb", "dest", "origin", "pieces", "weight", "hawb", "company"];  // not how many to print: that is always asked
 
 function airlineFields() {
   const f = {};
   for (const [key, id] of Object.entries(AIRLINE_IDS)) f[key] = $(id).value.trim();
   f.serialize = $("al-serial").checked ? "1" : "0";
   f.boxserial = $("al-box").checked ? "1" : "0";
+  if (!airlineNumbered()) f.from = f.copies = "";  // all labels are the same: there is only how many
   return f;
 }
+const airlineNumbered = () => $("al-serial").checked || $("al-box").checked;  // each label is for one box
 const addAirlineFields = form => Object.entries(airlineFields()).forEach(([k, v]) => form.append(k, v));
 
 function airlineReady() {  // enough to draw a label; the server checks the rest
   const f = airlineFields(), digits = f.awb.replace(/\D/g, "");
   const awbOk = (digits.length === 8 && /^\d{3}$/.test(f.code)) || digits.length === 11;
   return awbOk && Number.isInteger(+f.pieces) && +f.pieces >= 1;
+}
+
+function airlineCount() {  // how many labels to print; 0: not said yet
+  const count = +$("al-count").value;
+  return Number.isInteger(count) && count >= 1 ? count : 0;
+}
+
+function airlineWhich() {  // what will be printed, in words
+  const f = airlineFields(), count = airlineCount(), first = +(f.from || 1), copies = +(f.copies || 1);
+  if (!airlineNumbered()) return count === 1 ? "1 label" : `${count} labels`;
+  return (count === 1 ? `label ${first}` : `labels ${first}–${first + count - 1}`) + (copies > 1 ? ` × ${copies}` : "");
+}
+const airlineButton = () => airlineCount() ? "Print " + airlineWhich() : "Print labels";
+
+function showNumbered() {  // which box to start at, and copies of each, only make sense when the labels have numbers
+  $("al-from-field").hidden = $("al-copies-field").hidden = !airlineNumbered();
+}
+
+function askHowMany() {
+  $("al-count").setAttribute("aria-invalid", "true");
+  setNotice($("msg"), "How many labels do you want to print?", "bad");
+  $("al-count").focus();
 }
 
 function saveAirline() {
@@ -5451,6 +5488,7 @@ function restoreAirline() {
   AIRLINE_SAVED.forEach(k => { if (typeof saved[k] === "string") $(AIRLINE_IDS[k]).value = saved[k]; });
   $("al-serial").checked = saved.serialize === "1";
   $("al-box").checked = saved.boxserial === "1";
+  showNumbered();
 }
 
 async function loadMaster(force) {  // the airlines and companies printed before, offered as suggestions
@@ -5472,7 +5510,17 @@ function fillAirlineName() {  // the code of a known airline fills in its name, 
 
 function onAirlineInput(e) {
   const id = e.target.id;
-  if (id === "al-code") {
+  if (id === "al-count" || id === "al-copies") {  // these do not change what the label looks like
+    if (airlineCount() && $("al-count").getAttribute("aria-invalid")) {
+      $("al-count").removeAttribute("aria-invalid");
+      setNotice($("msg"), "");
+    }
+    renderFiles();
+    return;
+  }
+  if (id === "al-serial" || id === "al-box") {
+    showNumbered();
+  } else if (id === "al-code") {
     fillAirlineName();
   } else if (id === "al-name") {
     $("al-name").dataset.auto = "";
@@ -5505,6 +5553,8 @@ $("al-new").onclick = () => {
   Object.values(AIRLINE_IDS).forEach(id => { $(id).value = ""; });
   $("al-name").dataset.auto = "";
   $("al-serial").checked = $("al-box").checked = false;
+  $("al-count").removeAttribute("aria-invalid");
+  showNumbered();
   saveAirline();
   setNotice($("msg"), "");
   renderFiles();
@@ -5516,9 +5566,9 @@ $("al-new").onclick = () => {
 async function printAirline() {
   const p = current();
   if (!(p && p.label) || !airlineReady() || uploading) return;
-  const form = new FormData();
+  if (!airlineCount()) { askHowMany(); return; }
+  const form = new FormData(), which = airlineWhich();
   form.append("printer", p.name);
-  form.append("copies", $("copies").value || "1");
   addLabelFields(form);
   addAirlineFields(form);
   uploading = true;
@@ -5529,7 +5579,8 @@ async function printAirline() {
   catch (_) { data = {error: "Could not reach the print server."}; }
   uploading = false;
   if (data.ok) {
-    setNotice($("msg"), `Sent ${data.labels === 1 ? "1 label" : data.labels + " labels"} to ${p.info}.`, "ok");
+    setNotice($("msg"), `Sent ${which} to ${p.info}.`, "ok");
+    $("al-count").value = "";  // asked again for the next ones, so that a second click does not print them twice
     loadMaster(true);
   } else {
     setNotice($("msg"), data.error || "That did not work.", "bad");
@@ -5659,8 +5710,8 @@ function updateScanOptions() {
   const dpis = s.dpis.length ? s.dpis : [150, 300, 600];
   fillSelect($("dpi"), dpis.map(d => [d, d + " dpi" + (d <= 150 ? " (fast)" : d >= 600 ? " (slow)" : "")]),
              dpis.includes(300) ? 300 : dpis[Math.floor(dpis.length / 2)]);
-  $("mode-label").hidden = !s.modes.length;  // unknown: let the scanner use its default
-  fillSelect($("mode"), s.modes, "Color");
+  $("scan-color-label").hidden = !s.modes.length;  // unknown: let the scanner use its default
+  fillSelect($("scan-color"), s.modes, "Color");
 }
 $("scanner").onchange = updateScanOptions;
 
@@ -5710,7 +5761,7 @@ $("scan").onclick = async () => {
   const form = new FormData();
   form.append("device", $("scanner").value);
   form.append("dpi", $("dpi").value);
-  if (!$("mode-label").hidden) form.append("mode", $("mode").value);
+  if (!$("scan-color-label").hidden) form.append("mode", $("scan-color").value);
   let data;
   try { data = await (await fetch("/api/scan", {method: "POST", body: form})).json(); }
   catch (_) { data = {error: "Could not reach the print server."}; }
